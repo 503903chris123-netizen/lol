@@ -62,8 +62,8 @@ local SRC = [==[
 --    Kogane: 必须先有自己的 KingOfCursesEvo (Meguna), 绑定到它上面才放; 自己的 Kogane 是 0 就一直循环放
 --    KingOfCursesEvo (Meguna) 到 3 级后不再开领域, 其他塔照常开
 --  局外 (大厅):
---    整点前 1 分钟 (到整点后 15 分钟) 且这一小时还没打过 Pinata -> 去 Workspace.PinataTeleporters 里
---      人数 < 10 的传送器, 触发互动提示 (不模拟按键); 满人就换另一个
+--    整点前 1 分钟 (到整点后 15 分钟) 且这一小时还没打过 Pinata -> 暂停所有 Culling Games 逻辑,
+--      先离开 CG 传送器, 直接 TP 到 Workspace.PinataTeleporters 里人数 < 10 的传送器, 触发互动提示 (不模拟按键); 满人就换另一个
 --    其余时间 / Pinata 打完之后 -> 进 Culling Games 传送器 (Workspace.CullingGamesTeleporters) 打 CG
 --  PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 Remotes.Elevator
 --  结算界面出现 -> 自动 ExitGame 回大厅; 大厅超过 3 分钟没进游戏 -> 自动 rejoin
@@ -933,7 +933,7 @@ task.spawn(function()
 end)
 
 --========================================================--
--- 定时: 整点前进 Pinata, 打完 / 其余时间进第一个传送器
+-- 定时: 整点前进 Pinata, 打完 / 其余时间进 Culling Games
 --========================================================--
 
 local DONE_FILE = "PinataDoneEvent.txt"
@@ -970,7 +970,7 @@ local function WantPinata()
 	return inWindow and GetDone() ~= ev, ev
 end
 
--- 进了 Pinata 图就记为这个整点已打过; 之后回大厅就去打普通关
+-- 进了 Pinata 图就记为这个整点已打过; 之后回大厅就去打 Culling Games
 task.spawn(function()
 	local marked = false
 	while task.wait(1) do
@@ -1007,7 +1007,7 @@ local function FlatDist(a, b)
 	return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
 end
 
--- 走到某一点 (不 TP): 先寻路, 失败就直走; 卡住会跳
+-- 走到某一点 (不 TP): 先寻路, 失败就直走; 卡住会跳 (现在 Pinata 不再用它, 留着备用)
 local function WalkTo(goal, abort, timeout)
 	timeout = timeout or 45
 	local t0 = tick()
@@ -1173,6 +1173,9 @@ task.spawn(function()
 	end
 end)
 
+-- 切到 Pinata 之前先退出 Culling Games 传送器 (在下面 CG 部分里赋值; 这里先声明)
+local LeaveCG = function() end
+
 local function SetMode(mode)
 	if LobbyState.mode ~= mode then
 		LobbyState.mode = mode
@@ -1181,14 +1184,14 @@ local function SetMode(mode)
 	end
 end
 
--- Pinata: 走到人数 < 10 的传送器, 用 ProximityPrompt 触发 (不模拟按键); 满人了就换另一个
+-- Pinata: TP 到人数 < 10 的传送器旁边, 用 ProximityPrompt 触发 (不模拟按键); 满人了就换另一个
 local PRESS_GRACE = 20     -- 第一次触发之后这么多秒内, 当作"已经进去了", 不会因为满人而换走
 local SKIP_SECONDS = 20    -- 被换掉的传送器这么久内不再选
-local WALK_TIMEOUT = 15    -- 走路最多这么久, 还没到就直接 TP 到传送器旁边
 
 local function PinataLobby()
 	if LobbyState.mode ~= "pinata" then
 		LobbyState.skip, LobbyState.pressedAt, LobbyState.firstPress = {}, {}, {}
+		pcall(LeaveCG)   -- 先退出 CG 传送器, 避免被 CG 卡住
 	end
 	SetMode("pinata")
 
@@ -1244,20 +1247,10 @@ local function PinataLobby()
 	local pos = StandPosition(target)
 	if not pos then LobbyState.status = "找不到传送器位置" return end
 
-	-- 离得远: 先走过去; 走了 WALK_TIMEOUT 秒还没到 (卡住了) 就直接 TP 到传送器旁边
+	-- 离得远: 直接 TP 到传送器旁边
 	if FlatDist(root.Position, pos) > NEAR_DIST then
-		LobbyState.status = "走向 " .. target.Name
-		local chosen = target
-		WalkTo(pos, function()
-			return IsInGame() or (not WantPinata()) or LobbyState.target ~= chosen
-		end, WALK_TIMEOUT)
-
-		root = GetRoot()
-		if root and LobbyState.target == chosen and (not IsInGame()) and WantPinata()
-			and FlatDist(root.Position, pos) > NEAR_DIST then
-			LobbyState.status = "走不到, TP 到 " .. chosen.Name
-			pcall(function() root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
-		end
+		LobbyState.status = "TP 到 " .. target.Name
+		pcall(function() root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
 		return
 	end
 
@@ -1287,10 +1280,12 @@ end
 --   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance
 --   Remotes.CullingGamesTeleporters: Host -> ChooseStage(tp, false) · StartCountdown -> Start(tp) · Leave -> 清空
 --   进去之后不会重复 TP (只在不在传送器里 / 卡住超过 CG_STUCK 秒时才换一个)
+--   整点前后 (WantPinata) 时, 所有 CG 逻辑暂停
 --========================================================--
 
 local CGL = { teleporter = nil, enteredAt = 0, connected = nil, lastIndex = 0 }
 local CG_STUCK = 25   -- 进了传送器这么久还没开始游戏 -> 换一个传送器
+local CG_TP_CD = 0.5  -- 不在入口附近 (被传走了) 时, 多久后重新 TP
 
 local function GetCGRemote()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
@@ -1348,6 +1343,28 @@ local function CGEntrance(tp)
 	return teleports and teleports:FindFirstChild("Entrance")
 end
 
+-- 退出 CG 传送器: 尝试几个常见的 Leave remote, 再 TP 出传送器范围
+LeaveCG = function()
+	local tp = CGL.teleporter
+	CGL.teleporter = nil
+
+	local cg = GetCGRemote()
+	if cg and tp then
+		for _, n in ipairs({ "Leave", "LeaveTeleporter", "Exit", "Cancel" }) do
+			local r = cg:FindFirstChild(n)
+			if r and r:IsA("RemoteEvent") then
+				pcall(function() r:FireServer(tp) end)
+			end
+		end
+	end
+
+	local root = GetRoot()
+	local ent = tp and CGEntrance(tp)
+	if root and ent then
+		pcall(function() root.CFrame = CFrame.new(ent.Position + Vector3.new(0, 3, 25)) end)
+	end
+end
+
 local function ConnectCGRemote(remote)
 	if not remote or CGL.connected == remote then return end
 	CGL.connected = remote
@@ -1359,6 +1376,7 @@ local function ConnectCGRemote(remote)
 
 	if host and host:IsA("RemoteEvent") then
 		host.OnClientEvent:Connect(function(tp)
+			if WantPinata() then return end   -- 整点前后: 暂停 CG
 			CGL.teleporter = tp
 			CGL.enteredAt = tick()
 			task.wait(0.3)
@@ -1373,6 +1391,7 @@ local function ConnectCGRemote(remote)
 
 	if startCountdown and startCountdown:IsA("RemoteEvent") then
 		startCountdown.OnClientEvent:Connect(function()
+			if WantPinata() then return end   -- 整点前后: 暂停 CG
 			if not CGL.teleporter then return end
 			task.wait(0.2)
 
@@ -1408,11 +1427,11 @@ local function CGLobby()
 	local tp = CGL.teleporter
 	if tp and not tp.Parent then tp = nil CGL.teleporter = nil end
 
-	-- 已经选了传送器: 不在入口附近 (被传走了) 或者卡太久没开始 -> 重新选
+	-- 已经选了传送器: 不在入口附近 (被传走了) 超过 CG_TP_CD 秒, 或者卡太久没开始 -> 重新选
 	if tp then
 		local entrance = CGEntrance(tp)
 		local near = entrance and (root.Position - entrance.Position).Magnitude < 16
-		if (not near and tick() - CGL.enteredAt > 3) or tick() - CGL.enteredAt > CG_STUCK then
+		if (not near and tick() - CGL.enteredAt > CG_TP_CD) or tick() - CGL.enteredAt > CG_STUCK then
 			tp = nil
 			CGL.teleporter = nil
 		end
@@ -1542,6 +1561,7 @@ end)
 --  之后: AmplifyingSorcerer x1 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
 --  King: 金币 >= 2400 就放 (任何时候, 没放过才放); 不再放 Gojo
 --  所有塔放同一个坐标 (按 Colony 取), 升级所有自己的塔
+--  整点前后 (WantPinata) 时, 所有 CG 局内逻辑暂停 (IsCullingGame 返回 false)
 --========================================================--
 
 local CG_KING_GOLD = 2400
@@ -1578,8 +1598,9 @@ local function CurrentColony()
 	return nil
 end
 
+-- 整点前后要打 Pinata 时, 视为"不在 CG" -> 放塔 / 升级 / uuid 刷新 / King 金币检测全部暂停
 local function IsCullingGame()
-	return CurrentColony() ~= nil
+	return CurrentColony() ~= nil and not WantPinata()
 end
 
 local function CGPosition()
@@ -1769,10 +1790,12 @@ task.spawn(function()
 	end
 end)
 
--- Modifiers: 每秒选一次 (和原 CG 脚本一样)
+-- Modifiers: 每秒选一次 (和原 CG 脚本一样); 整点前后暂停
 task.spawn(function()
 	while task.wait(1) do
 		pcall(function()
+			if WantPinata() then return end
+
 			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 			local culling = remotes and remotes:FindFirstChild("CullingGames")
 			local modifiers = culling and culling:FindFirstChild("ChooseModifiers")
