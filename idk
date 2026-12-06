@@ -1,3 +1,4 @@
+
 -- PinataStarter (带错误显示的加载器)
 -- 脚本本体放在下面的 SRC 里: 语法错误 / 启动时的运行错误会直接显示在屏幕上 (可复制), 不会再"什么都没有"
 
@@ -58,7 +59,7 @@ local SRC = [==[
 --  局内 (Map 是 Anniversary / 场上有 Pinata): 跟着 Workspace.Mobs.Pinata 远程放塔 / 升级 / 开领域 (不走路)
 --    只认自己的塔: 自己的塔登记在 Registry 列表里 (Tower.Config.Owner == 自己, 或刚放下的), 放 / 升 / 删 / 开领域都只看这个列表
 --    Starter (Miracle / Harvester): 一开始放在固定位置; Pinata 越过它之后, 删掉, 改放在 Pinata 的 X + offset
---    Meguna  (King / Kogane / TreeOfLife): 放在 Pinata 的 X + offset, Pinata 越过塔 margin 格再删掉重放
+--    Meguna  (King / Kogane): 放在 Pinata 的 X + offset, Pinata 越过塔 margin 格再删掉重放
 --    Kogane: 必须先有自己的 KingOfCursesEvo (Meguna), 绑定到它上面才放; 自己的 Kogane 是 0 就一直循环放
 --    KingOfCursesEvo (Meguna) 到 3 级后不再开领域, 其他塔照常开
 --  局外 (大厅):
@@ -184,20 +185,92 @@ if PERF_ENABLED then
 			return false
 		end
 
-		-- 处理单个对象 (只做视觉降级, 不删结构)
-		local function Strip(inst)
-			if InSkipped(inst) then return end
+		-- Culling Games 局内: 只把地面变成 stud, 其余建筑全部删掉 (只动 Workspace.Map; 隐形零件 / 路径 / 出生点之类保留)
+		local KEEP_WORDS = { "waypoint", "path", "node", "spawn", "point", "hitbox", "zone", "track", "lane", "road" }
+		local function NameKept(n)
+			n = string.lower(tostring(n))
+			for _, w in ipairs(KEEP_WORDS) do
+				if string.find(n, w, 1, true) then return true end
+			end
+			return false
+		end
 
+		local function GetColonyName()
+			local map = Workspace:FindFirstChild("Map")
+			if not map then return nil end
+			for i = 1, 5 do
+				if map:FindFirstChild("Colony" .. i) then return "Colony" .. i, map end
+			end
+			return nil
+		end
+
+		local function IsGroundPart(part)
+			local sz = part.Size
+			return sz.Y <= 4 and sz.X * sz.Z >= 150
+		end
+
+		local function ProtectedChain(inst, map)
+			local p = inst
+			while p and p ~= map do
+				if NameKept(p.Name) then return true end
+				p = p.Parent
+			end
+			return false
+		end
+
+		local function StripColonyMap(inst, map)
 			if inst:IsA("BasePart") then
-				inst.CastShadow = false
-				inst.Reflectance = 0
-				inst.Material = Enum.Material.SmoothPlastic
-				if inst:IsA("MeshPart") then
-					pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
-					pcall(function() inst.TextureID = "" end)
+				if inst.Transparency >= 1 or ProtectedChain(inst, map) then return end
+				if IsGroundPart(inst) then
+					inst.CastShadow = false
+					inst.Reflectance = 0
+					inst.Material = Enum.Material.Plastic
+					pcall(function() inst.TopSurface = Enum.SurfaceType.Studs end)
+					if inst:IsA("MeshPart") then pcall(function() inst.TextureID = "" end) end
+					for _, c in ipairs(inst:GetChildren()) do
+						if c:IsA("SurfaceAppearance") or c:IsA("Decal") or c:IsA("Texture") then
+							pcall(function() c:Destroy() end)
+						end
+					end
+				else
+					pcall(function() inst:Destroy() end)   -- 多余的建筑
 				end
 			elseif inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
 				or inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+				or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Explosion")
+				or inst:IsA("Highlight") or inst:IsA("SelectionBox") or inst:IsA("Light")
+				or inst:IsA("SpecialMesh") then
+				if not ProtectedChain(inst, map) then pcall(function() inst:Destroy() end) end
+			end
+		end
+
+		-- 处理单个对象 (Pinata / 大厅: 降级所有表面; Culling Games: 保留表面, 地图只留地面 stud)
+		local function Strip(inst)
+			if InSkipped(inst) then return end
+
+			local keep = false   -- true = 保留零件表面 (CG 局内)
+			local colony, map = GetColonyName()
+			if colony then
+				if inst:IsDescendantOf(map) then
+					StripColonyMap(inst, map)
+					return
+				end
+				keep = true
+			end
+
+			if inst:IsA("BasePart") then
+				inst.CastShadow = false
+				if not keep then
+					inst.Reflectance = 0
+					inst.Material = Enum.Material.SmoothPlastic
+					if inst:IsA("MeshPart") then
+						pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
+						pcall(function() inst.TextureID = "" end)
+					end
+				end
+			elseif inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance") then
+				if not keep then pcall(function() inst:Destroy() end) end
+			elseif inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
 				or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Explosion")
 				or inst:IsA("Highlight") or inst:IsA("SelectionBox") then
 				pcall(function() inst:Destroy() end)
@@ -205,7 +278,7 @@ if PERF_ENABLED then
 				-- 灯光: PointLight / SpotLight / SurfaceLight 直接删
 				pcall(function() inst:Destroy() end)
 			elseif inst:IsA("SpecialMesh") then
-				pcall(function() inst.TextureId = "" end)
+				if not keep then pcall(function() inst.TextureId = "" end) end
 			elseif PERF_STRIP_PLAYERS and (inst:IsA("Accessory") or inst:IsA("Clothing")
 				or inst:IsA("ShirtGraphic") or inst:IsA("BodyColors")) then
 				if IsOtherCharacter(inst) then pcall(function() inst:Destroy() end) end
@@ -231,6 +304,26 @@ if PERF_ENABLED then
 					table.move(queue, n + 1, qn, 1)
 					for i = qn - n + 1, qn do queue[i] = nil end
 					qn = qn - n
+				end
+			end
+		end)
+
+		-- 进入 Culling Games 地图 (或换了 Colony) 时, 把整张地图重新扫一遍
+		task.spawn(function()
+			local swept = nil
+			while task.wait(1) do
+				local colony, map = GetColonyName()
+				local key = colony and (colony .. tostring(map)) or nil
+				if key and key ~= swept then
+					swept = key
+					local n = 0
+					for _, inst in ipairs(map:GetDescendants()) do
+						if inst.Parent then pcall(StripColonyMap, inst, map) end
+						n = n + 1
+						if n % 300 == 0 then RunService.Heartbeat:Wait() end
+					end
+				elseif not key then
+					swept = nil
 				end
 			end
 		end)
@@ -287,7 +380,7 @@ local GROUPS = {
 	-- offset: 放在 Pinata 的 X + offset; margin: Pinata 越过塔多少格才删掉重放
 	{ id = "starter", title = "Starter", short = "S", sub = "Miracle / Harvester", towers = { "MiracleSorcerer", "HarvesterCurse" },
 	  offset = -20, margin = 20, initial = Vector3.new(113.79, FIXED_Y, FIXED_Z) },
-	{ id = "meguna",  title = "Meguna",  short = "M", sub = "King / Kogane / TreeOfLife", towers = { "KingOfCursesEvo", "Kogane", "TreeOfLife" },
+	{ id = "meguna",  title = "Meguna",  short = "M", sub = "King / Kogane", towers = { "KingOfCursesEvo", "Kogane" },
 	  offset = -80, margin = 80 },
 }
 for _, g in ipairs(GROUPS) do
@@ -1558,7 +1651,7 @@ end)
 --========================================================--
 -- CULLING GAMES 局内 (Workspace.Map.Colony1~5) · 只认自己列表里的塔
 --  开局: HarvesterCurse x1 -> MiracleSorcerer x2
---  之后: TreeOfLife x1 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
+--  之后: TreeOfLife x2 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
 --  King: 金币 >= 2400 就放 (任何时候, 没放过才放); 不再放 Gojo
 --  所有塔放同一个坐标 (按 Colony 取), 升级所有自己的塔
 --  整点前后 (WantPinata) 时, 所有 CG 局内逻辑暂停 (IsCullingGame 返回 false)
@@ -1576,7 +1669,7 @@ local CG_NAMES = {
 	HARVESTER = "Harvester", MIRACLE = "Miracle", TREEOFLIFE = "TreeOfLife", KING = "King", KOGANE = "Kogane",
 }
 local CG_FARM = {}   -- UI 用 (没有农场塔的概念)
-local CG_TARGET = { HARVESTER = 1, MIRACLE = 2, TREEOFLIFE = 1, KING = 1, KOGANE = 1 }
+local CG_TARGET = { HARVESTER = 1, MIRACLE = 2, TREEOFLIFE = 2, KING = 1, KOGANE = 1 }
 local CG_ORDER = { "HARVESTER", "MIRACLE", "TREEOFLIFE", "KING", "KOGANE" }
 
 -- 每个 Colony 的放置坐标 (所有塔共用)
@@ -2067,6 +2160,7 @@ local uiOk, uiErr = pcall(function()
 	local JInfo = Card(CGPage, 1)
 	Pad(JInfo, 12, 8, 12, 8)
 	New("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, JInfo)
+	local JColony = InfoRow(JInfo, "Colony", 0)
 	local JWave = InfoRow(JInfo, "Wave", 1)
 	local JTime = InfoRow(JInfo, "时间", 2)
 	local JGold = InfoRow(JInfo, "Gold", 3)
@@ -2388,6 +2482,7 @@ local uiOk, uiErr = pcall(function()
 	end
 
 	local function RefreshCG()
+		JColony.Text = CurrentColony() or "-"
 		local wave = "-"
 		pcall(function()
 			local info = Workspace:FindFirstChild("Info")
@@ -2660,8 +2755,8 @@ local uiOk, uiErr = pcall(function()
 			status = string.format("Pinata · 我的塔 %d 座", #MyTowers())
 			pcall(RefreshPinata)
 		elseif cgGame then
-			badge, color = "CULLING", C.green
-			status = string.format("Culling Games · 我的塔 %d 座", #MyTowers())
+			badge, color = "CULLING · " .. (string.match(CurrentColony() or "", "%d+") and ("C" .. string.match(CurrentColony(), "%d+")) or "?"), C.green
+			status = string.format("Culling Games · %s · 我的塔 %d 座", CurrentColony() or "?", #MyTowers())
 			pcall(RefreshCG)
 		elseif inGame then
 			badge, color, status = "OTHER MAP", C.gray, LobbyState.status
