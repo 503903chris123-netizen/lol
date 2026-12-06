@@ -65,6 +65,7 @@ local SRC = [==[
 --    整点前 1 分钟 (到整点后 15 分钟) 且这一小时还没打过 Pinata -> 去 Workspace.PinataTeleporters 里
 --      人数 < 10 的传送器, 触发互动提示 (不模拟按键); 满人就换另一个
 --    其余时间 / Pinata 打完之后 -> 进 Culling Games 传送器 (Workspace.CullingGamesTeleporters) 打 CG
+--      CG 传送器: 直接 TP 到入口点位, 每次随机偏移 1 stud
 --  PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 Remotes.Elevator
 --  结算界面出现 -> 自动 ExitGame 回大厅; 大厅超过 3 分钟没进游戏 -> 自动 rejoin
 --  脚本一启动就开 Max Performance (只在客户端降级视觉, 不动结构; 设置在 PERF_* 变量)
@@ -1238,8 +1239,8 @@ local function PinataLobby()
 end
 
 --========================================================--
--- CULLING GAMES 大厅 (替换原来的 Teleporter1 流程)
---   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance, 再 tween 绕圈
+-- CULLING GAMES 大厅
+--   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance (每次随机偏移 1 stud)
 --   Remotes.CullingGamesTeleporters: Host -> ChooseStage(tp, false) · StartCountdown -> Start(tp) · Leave -> 清空
 --   到了入口之后不再乱走 (卡住超过 CG_STUCK 秒还没开始才换一个传送器)
 --========================================================--
@@ -1354,43 +1355,21 @@ task.spawn(function()
 	end
 end)
 
--- CG 传送器: 先 TP 到入口点位上方, 再 tween 绕一圈 (不绕圈传送器检测不到玩家进入)
-local CG_CIRCLE_R = 4.5
-local CG_CIRCLE_STEPS = 12
-local CG_CIRCLE_STEP_TIME = 0.08
+-- CG 传送器: 直接 TP 到入口点位上方, 每次在 X / Z 上随机偏移 1 stud 以内
+local CG_TP_OFFSET = 1
 
-local function TweenCircle(center, abort)
+local function TPToTeleporter(center)
 	local root = GetRoot()
 	if not root then return false end
 
-	local top = center + Vector3.new(0, 3, 0)
-	pcall(function() root.CFrame = CFrame.new(top) end)   -- TP 到传送器点位
+	local dx = (math.random() * 2 - 1) * CG_TP_OFFSET
+	local dz = (math.random() * 2 - 1) * CG_TP_OFFSET
+	local pos = center + Vector3.new(dx, 3, dz)
 
-	for i = 1, CG_CIRCLE_STEPS do
-		if abort and abort() then return false end
-		root = GetRoot()
-		if not root then return false end
-
-		local ang = (i / CG_CIRCLE_STEPS) * math.pi * 2
-		local p = top + Vector3.new(math.cos(ang) * CG_CIRCLE_R, 0, math.sin(ang) * CG_CIRCLE_R)
-		local ok = pcall(function()
-			local tw = TweenService:Create(root, TweenInfo.new(CG_CIRCLE_STEP_TIME, Enum.EasingStyle.Linear), {
-				CFrame = CFrame.new(p),
-			})
-			tw:Play()
-			tw.Completed:Wait()
-		end)
-		if not ok then return false end
-	end
-
-	root = GetRoot()
-	if root then
-		pcall(function() root.CFrame = CFrame.new(top) end)   -- 绕完回到中心
-	end
-	return true
+	return pcall(function() root.CFrame = CFrame.new(pos) end)
 end
 
--- Culling Games 大厅一步: 选空传送器 -> TP 到入口 + tween 绕圈 -> 发 TryToStart / Start
+-- Culling Games 大厅一步: 选空传送器 -> TP 到入口 (随机偏移 1 stud) -> 发 TryToStart / Start
 local function CGLobby()
 	SetMode("cg")
 
@@ -1431,10 +1410,10 @@ local function CGLobby()
 		return IsInGame() or WantPinata() or CGL.teleporter ~= tp
 	end
 
-	-- 还没进 / 被传走了 (离入口 > 8): TP 到点位 + tween 绕圈
+	-- 还没进 / 被传走了 (离入口 > 8): 直接 TP 到点位 (随机偏移 1 stud)
 	if (not CGL.arrived) or FlatDist(root.Position, center) > 8 then
-		LobbyState.status = "TP + 绕圈 · " .. tp.Name
-		TweenCircle(center, abort)
+		LobbyState.status = "TP · " .. tp.Name
+		TPToTeleporter(center)
 		if abort() then return end
 		if not CGL.arrived then
 			CGL.arrived = true
