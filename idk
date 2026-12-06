@@ -1391,7 +1391,7 @@ local function TweenCircle(center, abort)
 end
 
 -- Culling Games 大厅一步: 选空传送器 -> TP 到入口 + tween 绕圈 -> 发 TryToStart / Start
-local function CGLobbyStep()
+local function CGLobby()
 	SetMode("cg")
 
 	local root = GetRoot()
@@ -1456,16 +1456,6 @@ local function CGLobbyStep()
 			pcall(function() start:FireServer(tp) end)
 		end
 	end
-end
-
--- CG 大厅每一轮 (TP + 绕圈 + 发 Start) 至少间隔 CG_INTERVAL 秒
-local CG_INTERVAL = 1
-
-local function CGLobby()
-	local t0 = tick()
-	CGLobbyStep()
-	local rest = CG_INTERVAL - (tick() - t0)
-	if rest > 0 then task.wait(rest) end
 end
 
 --========================================================--
