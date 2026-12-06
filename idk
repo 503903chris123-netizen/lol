@@ -1904,12 +1904,8 @@ local uiOk, uiErr = pcall(function()
 	})
 	Gui.Parent = GetGuiParent()
 
-	-- 大厅全屏背景 (先创建, 在 Main 下面; 在大厅时铺满整个屏幕)
-	local Cover = New("Frame", {
-		Name = "LobbyCover", Size = UDim2.new(1, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0),
-		BackgroundColor3 = Color3.fromRGB(8, 8, 11), BackgroundTransparency = 0,
-		BorderSizePixel = 0, Active = false, Visible = false, ZIndex = 0,
-	}, Gui)
+	-- 大厅: 整个面板铺满全屏; 进游戏后恢复成小面板
+	local fullNow, savedPos = false, nil
 
 	--------------------------------------------------------
 	-- 主面板
@@ -2634,7 +2630,20 @@ local uiOk, uiErr = pcall(function()
 		PinataPage.Visible = pinata
 		CGPage.Visible = cgGame
 		OtherPage.Visible = inGame and (not pinata) and (not cgGame)
-		Cover.Visible = (not inGame) and Main.Visible   -- 在大厅: 全屏覆盖; 右侧 P 按钮可隐藏
+		local wantFull = not inGame
+		if wantFull ~= fullNow then
+			fullNow = wantFull
+			if wantFull then
+				savedPos = Main.Position
+				Main.AutomaticSize = Enum.AutomaticSize.None
+				Main.Size = UDim2.new(1, 0, 1, 0)
+				Main.Position = UDim2.new(0, 0, 0, 0)
+			else
+				Main.AutomaticSize = Enum.AutomaticSize.Y
+				Main.Size = UDim2.new(0, 324, 0, 0)
+				Main.Position = savedPos or UDim2.new(0, 24, 0.5, -230)
+			end
+		end
 
 		pcall(RefreshClock)
 
