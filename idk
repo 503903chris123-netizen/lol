@@ -65,7 +65,6 @@ local SRC = [==[
 --    整点前 1 分钟 (到整点后 15 分钟) 且这一小时还没打过 Pinata -> 去 Workspace.PinataTeleporters 里
 --      人数 < 10 的传送器, 触发互动提示 (不模拟按键); 满人就换另一个
 --    其余时间 / Pinata 打完之后 -> 进 Culling Games 传送器 (Workspace.CullingGamesTeleporters) 打 CG
---      CG 传送器: 直接 TP 到入口点位, 每次随机偏移 1 stud
 --  PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 Remotes.Elevator
 --  结算界面出现 -> 自动 ExitGame 回大厅; 大厅超过 3 分钟没进游戏 -> 自动 rejoin
 --  脚本一启动就开 Max Performance (只在客户端降级视觉, 不动结构; 设置在 PERF_* 变量)
@@ -150,6 +149,11 @@ if PERF_ENABLED then
 			end
 		end
 		ApplyLighting()
+		Lighting.ChildAdded:Connect(function(c)
+			if c:IsA("PostEffect") or c:IsA("Atmosphere") or c:IsA("Clouds") or c:IsA("Sky") then
+				task.defer(function() pcall(function() c:Destroy() end) end)
+			end
+		end)
 
 		-- 地形 / 水
 		pcall(function()
@@ -180,22 +184,56 @@ if PERF_ENABLED then
 			return false
 		end
 
-		-- 处理单个对象 (只在启动时处理一次现有的; 新出现的不管; 不改 Part 的材质 / 表面)
+		-- 处理单个对象 (只做视觉降级, 不删结构)
 		local function Strip(inst)
 			if InSkipped(inst) then return end
 
-			if inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
+			if inst:IsA("BasePart") then
+				inst.CastShadow = false
+				inst.Reflectance = 0
+				inst.Material = Enum.Material.SmoothPlastic
+				if inst:IsA("MeshPart") then
+					pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
+					pcall(function() inst.TextureID = "" end)
+				end
+			elseif inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
 				or inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
 				or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Explosion")
 				or inst:IsA("Highlight") or inst:IsA("SelectionBox") then
 				pcall(function() inst:Destroy() end)
 			elseif inst:IsA("Light") then
+				-- 灯光: PointLight / SpotLight / SurfaceLight 直接删
 				pcall(function() inst:Destroy() end)
+			elseif inst:IsA("SpecialMesh") then
+				pcall(function() inst.TextureId = "" end)
 			elseif PERF_STRIP_PLAYERS and (inst:IsA("Accessory") or inst:IsA("Clothing")
 				or inst:IsA("ShirtGraphic") or inst:IsA("BodyColors")) then
 				if IsOtherCharacter(inst) then pcall(function() inst:Destroy() end) end
 			end
 		end
+
+		-- 新出现的对象: 先攒起来, 下一帧再批量处理 (怪物 / 特效一次出很多个时不卡)
+		local queue, qn = {}, 0
+		Workspace.DescendantAdded:Connect(function(inst)
+			qn = qn + 1
+			queue[qn] = inst
+		end)
+
+		task.spawn(function()
+			while Alive() do
+				RunService.Heartbeat:Wait()
+				local n = math.min(qn, 400)
+				for i = 1, n do
+					local inst = queue[i]
+					if inst and inst.Parent then pcall(Strip, inst) end
+				end
+				if n > 0 then
+					table.move(queue, n + 1, qn, 1)
+					for i = qn - n + 1, qn do queue[i] = nil end
+					qn = qn - n
+				end
+			end
+		end)
 
 		-- 现有的全部处理一遍 (分批, 避免启动时卡一下)
 		local count = 0
@@ -1146,7 +1184,7 @@ end
 -- Pinata: 走到人数 < 10 的传送器, 用 ProximityPrompt 触发 (不模拟按键); 满人了就换另一个
 local PRESS_GRACE = 20     -- 第一次触发之后这么多秒内, 当作"已经进去了", 不会因为满人而换走
 local SKIP_SECONDS = 20    -- 被换掉的传送器这么久内不再选
-local WALK_TIMEOUT = 15    -- 每一轮走路最多这么久, 没到就下一轮继续走 (不 TP)
+local WALK_TIMEOUT = 15    -- 走路最多这么久, 还没到就直接 TP 到传送器旁边
 
 local function PinataLobby()
 	if LobbyState.mode ~= "pinata" then
@@ -1206,7 +1244,7 @@ local function PinataLobby()
 	local pos = StandPosition(target)
 	if not pos then LobbyState.status = "找不到传送器位置" return end
 
-	-- 离得远: 先走过去; 走不到就下一轮继续走 (不 TP)
+	-- 离得远: 先走过去; 走了 WALK_TIMEOUT 秒还没到 (卡住了) 就直接 TP 到传送器旁边
 	if FlatDist(root.Position, pos) > NEAR_DIST then
 		LobbyState.status = "走向 " .. target.Name
 		local chosen = target
@@ -1214,6 +1252,12 @@ local function PinataLobby()
 			return IsInGame() or (not WantPinata()) or LobbyState.target ~= chosen
 		end, WALK_TIMEOUT)
 
+		root = GetRoot()
+		if root and LobbyState.target == chosen and (not IsInGame()) and WantPinata()
+			and FlatDist(root.Position, pos) > NEAR_DIST then
+			LobbyState.status = "走不到, TP 到 " .. chosen.Name
+			pcall(function() root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+		end
 		return
 	end
 
@@ -1239,13 +1283,13 @@ local function PinataLobby()
 end
 
 --========================================================--
--- CULLING GAMES 大厅
---   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance (每次随机偏移 1 stud)
+-- CULLING GAMES 大厅 (替换原来的 Teleporter1 流程)
+--   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance
 --   Remotes.CullingGamesTeleporters: Host -> ChooseStage(tp, false) · StartCountdown -> Start(tp) · Leave -> 清空
---   到了入口之后不再乱走 (卡住超过 CG_STUCK 秒还没开始才换一个传送器)
+--   进去之后不会重复 TP (只在不在传送器里 / 卡住超过 CG_STUCK 秒时才换一个)
 --========================================================--
 
-local CGL = { teleporter = nil, arrived = false, enteredAt = 0, connected = nil, lastIndex = 0 }
+local CGL = { teleporter = nil, enteredAt = 0, connected = nil, lastIndex = 0 }
 local CG_STUCK = 25   -- 进了传送器这么久还没开始游戏 -> 换一个传送器
 
 local function GetCGRemote()
@@ -1316,7 +1360,6 @@ local function ConnectCGRemote(remote)
 	if host and host:IsA("RemoteEvent") then
 		host.OnClientEvent:Connect(function(tp)
 			CGL.teleporter = tp
-			CGL.arrived = true
 			CGL.enteredAt = tick()
 			task.wait(0.3)
 
@@ -1343,7 +1386,7 @@ local function ConnectCGRemote(remote)
 
 	if leave and leave:IsA("RemoteEvent") then
 		leave.OnClientEvent:Connect(function()
-			CGL.teleporter, CGL.arrived = nil, false
+			CGL.teleporter = nil
 		end)
 	end
 end
@@ -1355,21 +1398,7 @@ task.spawn(function()
 	end
 end)
 
--- CG 传送器: 直接 TP 到入口点位上方, 每次在 X / Z 上随机偏移 1 stud 以内
-local CG_TP_OFFSET = 1
-
-local function TPToTeleporter(center)
-	local root = GetRoot()
-	if not root then return false end
-
-	local dx = (math.random() * 2 - 1) * CG_TP_OFFSET
-	local dz = (math.random() * 2 - 1) * CG_TP_OFFSET
-	local pos = center + Vector3.new(dx, 3, dz)
-
-	return pcall(function() root.CFrame = CFrame.new(pos) end)
-end
-
--- Culling Games 大厅一步: 选空传送器 -> TP 到入口 (随机偏移 1 stud) -> 发 TryToStart / Start
+-- Culling Games 大厅一步
 local function CGLobby()
 	SetMode("cg")
 
@@ -1377,15 +1406,16 @@ local function CGLobby()
 	if not root then LobbyState.status = "等待角色" return end
 
 	local tp = CGL.teleporter
-	if tp and not tp.Parent then
-		tp = nil
-		CGL.teleporter, CGL.arrived = nil, false
-	end
+	if tp and not tp.Parent then tp = nil CGL.teleporter = nil end
 
-	-- 已经进去了: 卡太久没开始 -> 换一个
-	if tp and CGL.arrived and tick() - CGL.enteredAt > CG_STUCK then
-		tp = nil
-		CGL.teleporter, CGL.arrived = nil, false
+	-- 已经选了传送器: 不在入口附近 (被传走了) 或者卡太久没开始 -> 重新选
+	if tp then
+		local entrance = CGEntrance(tp)
+		local near = entrance and (root.Position - entrance.Position).Magnitude < 16
+		if (not near and tick() - CGL.enteredAt > 3) or tick() - CGL.enteredAt > CG_STUCK then
+			tp = nil
+			CGL.teleporter = nil
+		end
 	end
 
 	if not tp then
@@ -1395,37 +1425,22 @@ local function CGLobby()
 			LobbyState.status = "没有空的 CG 传送器"
 			return
 		end
-		CGL.teleporter, CGL.arrived = tp, false
+
+		local entrance = CGEntrance(tp)
+		if not entrance then LobbyState.status = "找不到 Entrance · " .. tp.Name return end
+
+		pcall(function() root.CFrame = CFrame.new(entrance.Position + Vector3.new(0, 3, 0)) end)
+		CGL.teleporter = tp
+		CGL.enteredAt = tick()
 	end
 
 	LobbyState.target = tp
 	local c, m = CGTeleporterCount(tp)
 	LobbyState.countText = c .. "/" .. m
+	LobbyState.status = "Culling Games · " .. tp.Name
 
-	local entrance = CGEntrance(tp)
-	if not entrance then LobbyState.status = "找不到 Entrance · " .. tp.Name return end
-	local center = entrance.Position
-
-	local function abort()
-		return IsInGame() or WantPinata() or CGL.teleporter ~= tp
-	end
-
-	-- 还没进 / 被传走了 (离入口 > 8): 直接 TP 到点位 (随机偏移 1 stud)
-	if (not CGL.arrived) or FlatDist(root.Position, center) > 8 then
-		LobbyState.status = "TP · " .. tp.Name
-		TPToTeleporter(center)
-		if abort() then return end
-		if not CGL.arrived then
-			CGL.arrived = true
-			CGL.enteredAt = tick()
-		end
-	else
-		LobbyState.status = "Culling Games · " .. tp.Name
-	end
-
-	-- 发开始
 	local remote = GetCGRemote()
-	if remote and CGL.teleporter == tp then
+	if remote then
 		local tryStart = remote:FindFirstChild("TryToStart")
 		if tryStart and tryStart:IsA("RemoteEvent") then
 			pcall(function() tryStart:FireServer(tp) end)
@@ -1436,6 +1451,27 @@ local function CGLobby()
 		end
 	end
 end
+
+local function LobbyStep()
+	if WantPinata() then
+		PinataLobby()
+	else
+		CGLobby()
+	end
+end
+
+task.spawn(function()
+	while task.wait(STEP_DELAY) do
+		if IsInGame() then
+			LobbyState.status = IsPinataMap() and "Pinata 游戏中" or "游戏中"
+			LobbyState.target = nil
+			LobbyState.mode = nil
+			LobbyState.countText = "-"
+		else
+			pcall(LobbyStep)
+		end
+	end
+end)
 
 --========================================================--
 -- PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 ReplicatedStorage.Remotes.Elevator
