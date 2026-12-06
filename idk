@@ -1,0 +1,2739 @@
+-- PinataStarter (带错误显示的加载器)
+-- 脚本本体放在下面的 SRC 里: 语法错误 / 启动时的运行错误会直接显示在屏幕上 (可复制), 不会再"什么都没有"
+
+local function GuiParent()
+	local ok, g = pcall(function() return gethui and gethui() end)
+	if ok and g then return g end
+	ok, g = pcall(function() return game:GetService("CoreGui") end)
+	if ok and g then return g end
+	return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function Banner(text, isError, seconds)
+	pcall(function()
+		local parent = GuiParent()
+		local old = parent:FindFirstChild("PinataStarterBanner")
+		if old then old:Destroy() end
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "PinataStarterBanner"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 1000000
+		gui.Parent = parent
+
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(0.9, 0, 0, isError and 220 or 34)
+		box.Position = UDim2.new(0.05, 0, 0, 8)
+		box.BackgroundColor3 = isError and Color3.fromRGB(40, 12, 14) or Color3.fromRGB(14, 16, 24)
+		box.BackgroundTransparency = 0.05
+		box.TextColor3 = isError and Color3.fromRGB(255, 150, 150) or Color3.fromRGB(180, 200, 255)
+		box.Font = Enum.Font.Code
+		box.TextSize = isError and 14 or 16
+		box.TextWrapped = true
+		box.MultiLine = true
+		box.TextEditable = false
+		box.ClearTextOnFocus = false
+		box.TextXAlignment = Enum.TextXAlignment.Left
+		box.TextYAlignment = Enum.TextYAlignment.Top
+		box.Text = text
+		box.Parent = gui
+
+		if seconds then
+			task.delay(seconds, function() pcall(function() gui:Destroy() end) end)
+		end
+	end)
+end
+
+Banner("PinataStarter: 加载器已运行, 正在编译脚本…", false, 4)
+
+if type(loadstring) ~= "function" then
+	Banner("PinataStarter 错误: 这个执行器没有 loadstring, 没法运行脚本", true)
+	return
+end
+
+local SRC = [==[
+--========================================================--
+-- PINATA STARTER (含大厅自动进传送器)
+--  局内 (Map 是 Anniversary / 场上有 Pinata): 跟着 Workspace.Mobs.Pinata 远程放塔 / 升级 / 开领域 (不走路)
+--    只认自己的塔: 自己的塔登记在 Registry 列表里 (Tower.Config.Owner == 自己, 或刚放下的), 放 / 升 / 删 / 开领域都只看这个列表
+--    Starter (Miracle / Harvester): 一开始放在固定位置; Pinata 越过它之后, 删掉, 改放在 Pinata 的 X + offset
+--    Meguna  (King / Kogane / Amplifying): 放在 Pinata 的 X + offset, Pinata 越过塔 margin 格再删掉重放
+--    Kogane: 必须先有自己的 KingOfCursesEvo (Meguna), 绑定到它上面才放; 自己的 Kogane 是 0 就一直循环放
+--    KingOfCursesEvo (Meguna) 到 3 级后不再开领域, 其他塔照常开
+--  局外 (大厅):
+--    整点前 1 分钟 (到整点后 15 分钟) 且这一小时还没打过 Pinata -> 去 Workspace.PinataTeleporters 里
+--      人数 < 10 的传送器, 触发互动提示 (不模拟按键); 满人就换另一个
+--    其余时间 / Pinata 打完之后 -> 进 Culling Games 传送器 (Workspace.CullingGamesTeleporters) 打 CG
+--  PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 Remotes.Elevator
+--  结算界面出现 -> 自动 ExitGame 回大厅; 大厅超过 3 分钟没进游戏 -> 自动 rejoin
+--  脚本一启动就开 Max Performance (只在客户端降级视觉, 不动结构; 设置在 PERF_* 变量)
+--  UI: 大厅 (Culling Games / Pinata 传送器人数 + 下次刷新) · Culling Games (带了的塔 / 放置的塔) · Pinata (单条道路小地图 + 日志)
+--========================================================--
+
+local environment = getgenv()
+
+-- 用 JobId 判断是否已在当前服务器运行
+print("[PinataStarter] 脚本开始加载")
+
+-- 重复执行 = 替换旧的一份: 旧实例的循环在下一次 task.wait 时自己退出, UI 会被新的重建
+-- (以前同一个服务器里第二次执行会直接退出, 看起来就是"什么都没有")
+local RUN = {}
+environment.PinataStarterRun = RUN
+environment.PinataStarterJob = game.JobId
+
+local function Alive()
+	return environment.PinataStarterRun == RUN
+end
+
+local realTask = task
+local task = setmetatable({
+	wait = function(...)
+		if not Alive() then error("PinataStarter: 已被新的一份替换", 0) end
+		return realTask.wait(...)
+	end,
+}, { __index = realTask })
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local PathfindingService = game:GetService("PathfindingService")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+
+--========================================================--
+-- MAX PERFORMANCE (脚本一启动就开, 不管在哪张图)
+--   只在客户端删视觉效果: 灯光 (Light) / 贴图 (Decal / Texture / SurfaceAppearance / MeshPart.TextureID / SpecialMesh) / 粒子 / 阴影 / 后处理 / 别人的角色外观
+--   绝不删: Part / Model / Value / Remote / Prompt / Gui, 也不碰 Teleporters / PinataTeleporters / Towers / Mobs 的结构
+--   所以放塔 / 升级 / Owner 判断 / Map 检测 / 传送器 / Pinata 追踪 都不受影响
+--========================================================--
+
+local PERF_ENABLED = true
+local PERF_FPS_CAP = 0              -- 0 = 不限帧; 想限制就写 60 / 144
+local PERF_DISABLE_3D = false       -- true = 直接关掉 3D 渲染 (最省, 但画面全黑, 只靠 UI 看状态)
+local PERF_STRIP_PLAYERS = true     -- 别人的角色: 删配饰 / 衣服 / 脸
+local PERF_SKIP = { Teleporters = true, PinataTeleporters = true }   -- 这些文件夹里面完全不动
+
+if PERF_ENABLED then
+	task.spawn(function()
+		local okPerf, errPerf = pcall(function()
+		local Lighting = game:GetService("Lighting")
+		local RunService = game:GetService("RunService")
+
+		-- 全局渲染设置
+		pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+		pcall(function() settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04 end)
+		pcall(function() settings().Physics.AllowSleep = true end)
+		pcall(function() if setfpscap then setfpscap(PERF_FPS_CAP) end end)
+		pcall(function() if PERF_DISABLE_3D then RunService:Set3dRenderingEnabled(false) end end)
+
+		-- 光照
+		local function ApplyLighting()
+			pcall(function() Lighting.GlobalShadows = false end)
+			pcall(function() Lighting.FogEnd = 9e9; Lighting.FogStart = 9e9 end)
+			pcall(function() Lighting.ShadowSoftness = 0 end)
+			pcall(function() Lighting.EnvironmentDiffuseScale = 0; Lighting.EnvironmentSpecularScale = 0 end)
+			pcall(function() if sethiddenproperty then sethiddenproperty(Lighting, "Technology", Enum.Technology.Compatibility) end end)
+			-- 没有天空 / 灯光之后场景全靠环境光, 调成统一的亮灰色, 不会黑屏
+			pcall(function()
+				Lighting.Ambient = Color3.fromRGB(190, 190, 190)
+				Lighting.OutdoorAmbient = Color3.fromRGB(190, 190, 190)
+				Lighting.Brightness = 1
+				Lighting.ClockTime = 12
+			end)
+			for _, c in ipairs(Lighting:GetChildren()) do
+				if c:IsA("PostEffect") or c:IsA("Atmosphere") or c:IsA("Clouds") or c:IsA("Sky") then
+					pcall(function() c:Destroy() end)
+				end
+			end
+		end
+		ApplyLighting()
+		Lighting.ChildAdded:Connect(function(c)
+			if c:IsA("PostEffect") or c:IsA("Atmosphere") or c:IsA("Clouds") or c:IsA("Sky") then
+				task.defer(function() pcall(function() c:Destroy() end) end)
+			end
+		end)
+
+		-- 地形 / 水
+		pcall(function()
+			local terrain = Workspace:FindFirstChildOfClass("Terrain")
+			if terrain then
+				terrain.WaterWaveSize, terrain.WaterWaveSpeed = 0, 0
+				terrain.WaterReflectance, terrain.WaterTransparency = 0, 1
+				if sethiddenproperty then sethiddenproperty(terrain, "Decoration", false) end
+			end
+		end)
+
+		local function InSkipped(inst)
+			local p = inst
+			while p and p ~= Workspace do
+				if PERF_SKIP[p.Name] and p.Parent == Workspace then return true end
+				p = p.Parent
+			end
+			return false
+		end
+
+		local function IsOtherCharacter(inst)
+			local model = inst:FindFirstAncestorOfClass("Model")
+			while model do
+				local plr = Players:GetPlayerFromCharacter(model)
+				if plr then return plr ~= LocalPlayer end
+				model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model")
+			end
+			return false
+		end
+
+		-- 处理单个对象 (只做视觉降级, 不删结构)
+		local function Strip(inst)
+			if InSkipped(inst) then return end
+
+			if inst:IsA("BasePart") then
+				inst.CastShadow = false
+				inst.Reflectance = 0
+				inst.Material = Enum.Material.SmoothPlastic
+				if inst:IsA("MeshPart") then
+					pcall(function() inst.RenderFidelity = Enum.RenderFidelity.Performance end)
+					pcall(function() inst.TextureID = "" end)
+				end
+			elseif inst:IsA("Decal") or inst:IsA("Texture") or inst:IsA("SurfaceAppearance")
+				or inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+				or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles") or inst:IsA("Explosion")
+				or inst:IsA("Highlight") or inst:IsA("SelectionBox") then
+				pcall(function() inst:Destroy() end)
+			elseif inst:IsA("Light") then
+				-- 灯光: PointLight / SpotLight / SurfaceLight 直接删
+				pcall(function() inst:Destroy() end)
+			elseif inst:IsA("SpecialMesh") then
+				pcall(function() inst.TextureId = "" end)
+			elseif PERF_STRIP_PLAYERS and (inst:IsA("Accessory") or inst:IsA("Clothing")
+				or inst:IsA("ShirtGraphic") or inst:IsA("BodyColors")) then
+				if IsOtherCharacter(inst) then pcall(function() inst:Destroy() end) end
+			end
+		end
+
+		-- 新出现的对象: 先攒起来, 下一帧再批量处理 (怪物 / 特效一次出很多个时不卡)
+		local queue, qn = {}, 0
+		Workspace.DescendantAdded:Connect(function(inst)
+			qn = qn + 1
+			queue[qn] = inst
+		end)
+
+		task.spawn(function()
+			while Alive() do
+				RunService.Heartbeat:Wait()
+				local n = math.min(qn, 400)
+				for i = 1, n do
+					local inst = queue[i]
+					if inst and inst.Parent then pcall(Strip, inst) end
+				end
+				if n > 0 then
+					table.move(queue, n + 1, qn, 1)
+					for i = qn - n + 1, qn do queue[i] = nil end
+					qn = qn - n
+				end
+			end
+		end)
+
+		-- 现有的全部处理一遍 (分批, 避免启动时卡一下)
+		local count = 0
+		for _, inst in ipairs(Workspace:GetDescendants()) do
+			pcall(Strip, inst)
+			count = count + 1
+			if count % 300 == 0 then RunService.Heartbeat:Wait() end
+		end
+
+		-- 别人的角色: 之后有人进 / 重生也处理
+		if PERF_STRIP_PLAYERS then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer and plr.Character then
+					for _, d in ipairs(plr.Character:GetDescendants()) do pcall(Strip, d) end
+				end
+			end
+		end
+
+		print("[PinataStarter] Max Performance 已开启 · 处理了 " .. count .. " 个对象")
+		end)
+		if not okPerf then warn("[PinataStarter] Max Performance 出错 (不影响其余功能): " .. tostring(errPerf)) end
+	end)
+end
+
+--========================================================--
+-- 设置
+--========================================================--
+
+local PLACE_DELAY = 0.03     -- 放置循环间隔
+local UPGRADE_DELAY = 0.05   -- 升级循环间隔
+local DOMAIN_DELAY = 0.05    -- 开领域循环间隔
+local PLACE_GUARD = 0.8      -- 放塔请求发出后, 这么久内不重复放同一个塔 (等它出现在场上 / 被登记进列表)
+
+local DOMAIN_MAX_LEVEL = 3   -- Meguna 到达这个等级后不再开领域 (想"3级以后"才停, 改成 4)
+
+-- 大厅 / 定时
+local PREP_SECONDS = 60           -- 整点前多少秒开始准备进 Pinata (1 分钟); 到点不管在哪都会 leave 回大厅
+local FIXED_Y = 0.69              -- 放塔位置: 只改 X, Y / Z 固定
+local FIXED_Z = -109.06
+local TOWER_SPACING = 2           -- 同一组里每个塔 X 方向错开多少格 (Kogane 不偏移)
+local AFTER_SECONDS = 900         -- 整点后 15 分钟内, 只要这个整点还没打过 Pinata 就继续进; 打过了就去 Culling Games
+local PINATA_MAP_KEYWORD = "anniversary"   -- Workspace.Map 里的地图名包含这个词 = Pinata 图
+local NEAR_DIST = 6               -- 离传送器多近算"到了"
+local HOLD_RETRY = 8              -- 触发互动后多久还在大厅就再触发一次
+local STEP_DELAY = 0.5            -- 大厅循环间隔
+local KING_SETTLE = 0.3           -- King 出现后等多久再绑定 Kogane (让服务器把 Owner 配好)
+local MAP_SPAN = 320              -- 小地图默认显示多少格长的走廊 (不够会自动撑开)
+
+-- 两组塔 (偏移是固定的, 不再提供 UI 修改)
+local GROUPS = {
+	-- offset: 放在 Pinata 的 X + offset; margin: Pinata 越过塔多少格才删掉重放
+	{ id = "starter", title = "Starter", short = "S", sub = "Miracle / Harvester", towers = { "MiracleSorcerer", "HarvesterCurse" },
+	  offset = -20, margin = 20, initial = Vector3.new(113.79, FIXED_Y, FIXED_Z) },
+	{ id = "meguna",  title = "Meguna",  short = "M", sub = "King / Kogane / Amplifying", towers = { "KingOfCursesEvo", "Kogane", "AmplifyingSorcerer" },
+	  offset = -80, margin = 80 },
+}
+for _, g in ipairs(GROUPS) do
+	g.anchor = g.initial  -- 当前放塔的位置 (Vector3, Y/Z 固定); 有 initial 的组一开始就放在这个固定位置
+	g.selling = false     -- 正在删塔, 暂停放置
+	g.reanchor = false
+	g.leftInitial = false -- 有 initial 的组: 第一次越过固定位置之后才用 margin
+end
+
+local MEGUNA_NAME = "KingOfCursesEvo"
+
+-- Kogane: 从 GetAllData 获取不到 uuid 时用这个固定 uuid, 放置时第 3 个参数绑定自己的 KingOfCursesEvo
+local KOGANE_UUID = "f4794151-3ac0-47a5-8dab-05829561c830"
+local KOGANE_ANGLES = CFrame.Angles(-3.1415927410125732, 0, -3.1415927410125732)
+
+local AMPLIFYING = "AmplifyingSorcerer"   -- 实际名字不确定: 名字里带 "amplif" 的都算
+local realName = {}                        -- [基础塔名] = GetAllData 里查到的真实塔名 (去掉编号)
+
+--========================================================--
+-- 对象 (局内才有, 用到时才去找, 找不到只是这一次不执行)
+--========================================================--
+
+local function Lazy(root, ...)
+	local path = { ... }
+	return setmetatable({}, {
+		__index = function(_, key)
+			local o = root
+			for _, n in ipairs(path) do
+				o = o and o:FindFirstChild(n)
+			end
+			if not o then
+				error("missing: " .. table.concat(path, "."), 0)
+			end
+			local v = o[key]
+			if type(v) == "function" then
+				return function(_, ...) return v(o, ...) end
+			end
+			return v
+		end,
+	})
+end
+
+local SpawnNewTower = Lazy(ReplicatedStorage, "Functions", "SpawnNewTower")
+local UpgradeTower = Lazy(ReplicatedStorage, "Functions", "UpgradeTower")
+local SellTower = Lazy(ReplicatedStorage, "Functions", "SellTower")
+local GetAllData = Lazy(ReplicatedStorage, "Remotes", "GetAllData")
+
+--========================================================--
+-- 局内 / 局外判断
+--========================================================--
+
+-- 局内: Workspace.Map 里有东西; 备用: 有 Workspace.Info.Wave
+local function IsInGame()
+	local map = Workspace:FindFirstChild("Map")
+	if map and #map:GetChildren() > 0 then return true end
+
+	local info = Workspace:FindFirstChild("Info")
+	if info and info:FindFirstChild("Wave") then return true end
+	return false
+end
+
+-- Pinata 图: Workspace.Map.Anniversary (地图名包含 anniversary 也算); 备用: 场上有 Pinata
+local function IsPinataMap()
+	if not IsInGame() then return false end
+
+	local map = Workspace:FindFirstChild("Map")
+	if map and map:FindFirstChild("Anniversary") then return true end
+	if map then
+		if string.find(string.lower(map.Name), PINATA_MAP_KEYWORD, 1, true) and map.Name ~= "Map" then
+			return true
+		end
+		for _, c in ipairs(map:GetChildren()) do
+			if string.find(string.lower(c.Name), PINATA_MAP_KEYWORD, 1, true) then
+				return true
+			end
+		end
+	end
+
+	local mobs = Workspace:FindFirstChild("Mobs")
+	if mobs and mobs:FindFirstChild("Pinata") then return true end
+	return false
+end
+
+--========================================================--
+-- 等局内加载完再做举动 (地图 / 角色 / 其他玩家加载完), 否则刚进局就可能误判地图而退出
+--========================================================--
+
+local GAME_LOAD_GRACE = 8   -- 检测到进入局内后, 至少等这么多秒才允许做"退出"类举动
+local gameSince = nil
+
+task.spawn(function()
+	while task.wait(0.25) do
+		if IsInGame() then
+			gameSince = gameSince or tick()
+		else
+			gameSince = nil
+		end
+	end
+end)
+
+local function IsGameReady()
+	if not gameSince or tick() - gameSince < GAME_LOAD_GRACE then return false end
+
+	local map = Workspace:FindFirstChild("Map")
+	if not (map and #map:GetChildren() > 0) then return false end
+
+	local char = LocalPlayer.Character
+	if not (char and char:FindFirstChild("HumanoidRootPart")) then return false end
+	return true
+end
+
+--========================================================--
+-- 塔名 / uuid
+--========================================================--
+
+local function NameMatches(instName, base)
+	local n = string.lower(tostring(instName))
+	local b = string.lower(base)
+	if string.sub(n, 1, #b) ~= b then return false end
+	return string.match(string.sub(n, #b + 1), "^[%s%d_%-%.%(%)]*$") ~= nil
+end
+
+local function DataNameMatches(base, name)
+	if base == AMPLIFYING then
+		return string.find(string.lower(tostring(name)), "amplif", 1, true) ~= nil
+	end
+	return NameMatches(name, base)
+end
+
+local function StripNumber(name)
+	local base = string.gsub(tostring(name), "[%s_%-%.]*%d+$", "")
+	return base
+end
+
+-- 场上的塔实例是否属于这个塔名
+local function InstMatches(instName, base)
+	if base == AMPLIFYING then
+		return string.find(string.lower(tostring(instName)), "amplif", 1, true) ~= nil
+	end
+	return NameMatches(instName, realName[base] or base)
+end
+
+--========================================================--
+-- 自己的塔列表 (Registry): 只有进了这个列表的塔才会被放置判断 / 升级 / 删除 / 开领域用到
+--   进列表的条件:
+--     1) Tower.Config.Owner 是自己 (ObjectValue / 属性 / 名字 / UserId 都认)
+--     2) Owner 读不到时: 房间里只有自己, 或者刚发出放置请求 (3 秒内) 出现的同名新塔
+--     3) SpawnNewTower 直接返回了塔实例
+--   Owner 明确是别人的塔永远不会进列表
+--========================================================--
+
+local Registry = {}      -- [塔实例] = true
+local pendingPlace = {}  -- [基础塔名] = 发出放置请求的时间
+
+local ownerLogged = false
+
+-- 返回 true (是我的) / false (是别人的) / nil (读不到)
+local function OwnerState(tower)
+	if not tower then return false end
+
+	local cfg = tower:FindFirstChild("Config")
+	local owner = cfg and cfg:FindFirstChild("Owner")
+
+	local v
+	if owner then
+		local ok, val = pcall(function() return owner.Value end)
+		if ok then v = val end
+	else
+		local ok, a = pcall(function() return tower:GetAttribute("Owner") end)
+		if ok then v = a end
+	end
+
+	if v == nil then return nil end
+
+	if not ownerLogged then
+		ownerLogged = true
+		print("[PinataStarter] Owner 类型 = " .. typeof(v) .. ", 值 = " .. tostring(v))
+	end
+
+	local t = typeof(v)
+	if t == "Instance" then return v == LocalPlayer end
+	if t == "number" then return v == LocalPlayer.UserId end
+	if t == "string" then
+		return v == LocalPlayer.Name or v == LocalPlayer.DisplayName or v == tostring(LocalPlayer.UserId)
+	end
+	return false
+end
+
+-- 发出放置请求之后调用: 记下时间, 让新出现的同名塔能被登记; 返回值是塔实例就直接登记
+local function NotePlaced(base, ret)
+	pendingPlace[base] = tick()
+	if typeof(ret) == "Instance" and ret.Parent and OwnerState(ret) ~= false then
+		Registry[ret] = true
+		pendingPlace[base] = nil
+	end
+end
+
+local function ClaimPending(inst)
+	for base, t in pairs(pendingPlace) do
+		if tick() - t < 3 and InstMatches(inst.Name, base) then
+			pendingPlace[base] = nil
+			return true
+		end
+	end
+	return false
+end
+
+local function ScanTowers()
+	for inst in pairs(Registry) do
+		if not inst.Parent then Registry[inst] = nil end
+	end
+
+	local folder = Workspace:FindFirstChild("Towers")
+	if not folder then return end
+
+	for _, t in ipairs(folder:GetChildren()) do
+		if not Registry[t] then
+			local st = OwnerState(t)
+			if st == true then
+				Registry[t] = true
+			elseif st == nil then
+				if #Players:GetPlayers() <= 1 or ClaimPending(t) then
+					Registry[t] = true
+				end
+			end
+		end
+	end
+end
+
+task.spawn(function()
+	while task.wait(0.1) do
+		pcall(ScanTowers)
+	end
+end)
+
+-- 自己的所有塔 (来自列表)
+local function MyTowers()
+	local list = {}
+	for inst in pairs(Registry) do
+		if inst.Parent then table.insert(list, inst) end
+	end
+	return list
+end
+
+local uuidByName = {}   -- [塔名] = uuid
+local lastData = 0
+
+local function RefreshUUIDs()
+	if tick() - lastData < 3 then return end
+	lastData = tick()
+
+	local ok, data = pcall(function() return GetAllData:InvokeServer() end)
+	if not ok or type(data) ~= "table" or type(data.Towers) ~= "table" then return end
+
+	local hasFlag = false
+	for _, t in pairs(data.Towers) do
+		if type(t) == "table" and t.Equipped ~= nil then hasFlag = true break end
+	end
+
+	for _, g in ipairs(GROUPS) do
+		for _, base in ipairs(g.towers) do
+			local found, foundEquipped, foundName
+			for _, t in pairs(data.Towers) do
+				if type(t) == "table" and t.Name and t.UUID and DataNameMatches(base, t.Name) then
+					local isEq = (not hasFlag) or (t.Equipped == true)
+					if not found or (isEq and not foundEquipped) then
+						found, foundEquipped, foundName = t.UUID, isEq, t.Name
+					end
+				end
+			end
+			if foundName then realName[base] = StripNumber(foundName) end
+
+			-- 没装备的不放
+			local usable = found and ((not hasFlag) or foundEquipped)
+			if usable and not uuidByName[base] then
+				print("[PinataStarter] " .. base .. " uuid = " .. tostring(found))
+			end
+			uuidByName[base] = usable and found or nil
+		end
+	end
+end
+
+task.spawn(function()
+	while task.wait(1) do
+		pcall(RefreshUUIDs)
+	end
+end)
+
+--========================================================--
+-- 日志 (UI 显示什么时候放 / 什么时候删)
+--========================================================--
+
+local Log = {}
+local function AddLog(kind, text)
+	table.insert(Log, 1, { t = os.time(), kind = kind, text = text })
+	if #Log > 30 then table.remove(Log) end
+end
+
+--========================================================--
+-- Pinata 位置
+--========================================================--
+
+local lastPinataX = nil   -- 给 UI 显示
+
+local function GetPinataPosition()
+	local mobs = Workspace:FindFirstChild("Mobs")
+	local pinata = mobs and mobs:FindFirstChild("Pinata")
+	if not pinata then return nil end
+
+	local ok, cf = pcall(function() return pinata:GetPivot() end)
+	if ok and cf then return cf.Position end
+	return nil
+end
+
+--========================================================--
+-- 放置 / 删除 / 重放 (全部远程放, 不走路; 只认自己列表里的塔)
+--========================================================--
+
+local function Dir(g)
+	return g.offset >= 0 and 1 or -1
+end
+
+-- Pinata 越过塔多少格才删掉重放 (有 initial 的组: 第一次用固定位置时, 越过就删, 不加 margin)
+local function Margin(g)
+	if g.initial and not g.leftInitial then return 0 end
+	return g.margin or 0
+end
+
+-- 触发删除的 Pinata X: 越过 anchor 这么远
+local function DeleteX(g)
+	if not g.anchor then return nil end
+	return g.anchor.X + Dir(g) * Margin(g)
+end
+
+-- 这一组场上自己的塔
+local function GetGroupTowers(g)
+	local list = {}
+	for _, t in ipairs(MyTowers()) do
+		for _, base in ipairs(g.towers) do
+			if InstMatches(t.Name, base) then
+				table.insert(list, t)
+				break
+			end
+		end
+	end
+	return list
+end
+
+-- 场上自己的某个塔名的数量
+local function CountMine(base)
+	local n = 0
+	for _, t in ipairs(MyTowers()) do
+		if InstMatches(t.Name, base) then n = n + 1 end
+	end
+	return n
+end
+
+-- 场上自己的第一个这个塔名的实例
+local function FindMine(base)
+	for _, t in ipairs(MyTowers()) do
+		if InstMatches(t.Name, base) then return t end
+	end
+	return nil
+end
+
+-- 放塔之前先拿到目标位置: 组里已经有位置就用它; 还没有 -> 用 Pinata 中心点 + offset 算 (Y / Z 固定)
+local function ResolveTarget(g)
+	if g.anchor then return g.anchor end
+
+	local p = GetPinataPosition()
+	if not p then return nil end
+
+	g.anchor = Vector3.new(p.X + g.offset, FIXED_Y, FIXED_Z)
+	print("[PinataStarter] " .. g.title .. " 放置位置: " .. tostring(g.anchor))
+	AddLog("place", string.format("%s 目标位置 X=%.0f", g.title, g.anchor.X))
+	return g.anchor
+end
+
+-- 每个塔名一个疯狂放置循环 (只在 Pinata 图里放; 自己列表里这个塔数量是 0 才放)
+local function StartPlacer(g, base)
+	-- 同一组里每个塔 X 错开一点 (不叠放); Kogane 不偏移
+	local slotX = 0
+	if base ~= "Kogane" then
+		local idx = 0
+		for _, b in ipairs(g.towers) do
+			if b == base then break end
+			if b ~= "Kogane" then idx = idx + 1 end
+		end
+		slotX = idx * TOWER_SPACING
+	end
+
+	task.spawn(function()
+		local lastWarn = 0
+		while true do
+			task.wait(PLACE_DELAY)
+			pcall(function()
+				if g.selling or not IsPinataMap() then return end
+				if CountMine(base) > 0 then return end
+				if tick() - (pendingPlace[base] or 0) < PLACE_GUARD then return end
+
+				-- 1) 先拿目标放置位置 (Pinata 中心点 + 偏移 X)
+				local pos = ResolveTarget(g)
+				if not pos then return end
+
+				if base == "Kogane" then
+					-- 2) Kogane: 必须先有自己的 Meguna (KingOfCursesEvo), 再绑定到它上面
+					local king = FindMine(MEGUNA_NAME)
+					if not king then
+						g.kingInst = nil
+						return
+					end
+					if g.kingInst ~= king then
+						g.kingInst, g.kingAt = king, tick()
+					end
+					if tick() - (g.kingAt or 0) < KING_SETTLE then return end
+
+					local uuid = uuidByName[base] or KOGANE_UUID
+					local ok, ret = pcall(function()
+						return SpawnNewTower:InvokeServer(uuid, CFrame.new(pos) * KOGANE_ANGLES, king)
+					end)
+					if ok then NotePlaced(base, ret) end
+					if ok and ret then
+						AddLog("place", string.format("放置 Kogane · X=%.0f", pos.X))
+					elseif tick() - lastWarn > 1 then
+						lastWarn = tick()
+						warn("[Kogane] 放置失败", ok, ret)
+					end
+				else
+					local uuid = uuidByName[base]
+					if not uuid then return end
+
+					local target = pos + Vector3.new(slotX, 0, 0)
+					local ok, ret = pcall(function()
+						return SpawnNewTower:InvokeServer(uuid, CFrame.new(target))
+					end)
+					if ok then NotePlaced(base, ret) end
+					if ok and ret then
+						AddLog("place", string.format("放置 %s · X=%.0f", realName[base] or base, target.X))
+					end
+				end
+			end)
+		end
+	end)
+end
+
+for _, g in ipairs(GROUPS) do
+	for _, base in ipairs(g.towers) do
+		StartPlacer(g, base)
+	end
+end
+
+local sellingInst = {}  -- [塔实例] = true (删除请求还没返回)
+
+-- 跟踪 Pinata: 第一次定位, 之后 Pinata 走到某组塔后面就删掉这组塔重放
+task.spawn(function()
+	while task.wait(0.03) do
+		pcall(function()
+			if not IsPinataMap() then
+				lastPinataX = nil
+				return
+			end
+
+			local pos = GetPinataPosition()
+			if not pos then return end
+			lastPinataX = pos.X
+
+			for _, g in ipairs(GROUPS) do
+				if not g.anchor then
+					g.anchor = Vector3.new(pos.X + g.offset, FIXED_Y, FIXED_Z)
+					print("[PinataStarter] " .. g.title .. " 放置位置: " .. tostring(g.anchor))
+					AddLog("place", string.format("%s 目标位置 X=%.0f", g.title, g.anchor.X))
+				else
+					local passed = g.reanchor or (pos.X - g.anchor.X) * Dir(g) >= Margin(g)
+					if passed or g.selling then
+						if not g.selling then
+							AddLog("sell", string.format("删除 %s · Pinata 越过 (X=%.0f)", g.title, pos.X))
+						end
+						-- 条件成立: 疯狂删除这组塔, 直到删干净, 再按最新位置重放 (条件随之不再成立)
+						g.selling = true
+						local left = GetGroupTowers(g)
+						if #left == 0 then
+							g.reanchor = false
+							g.leftInitial = true
+							g.anchor = Vector3.new(pos.X + g.offset, FIXED_Y, FIXED_Z)
+							g.selling = false
+							print("[PinataStarter] " .. g.title .. " 已删除, 重放位置: " .. tostring(g.anchor))
+							AddLog("place", string.format("重放 %s → X=%.0f", g.title, g.anchor.X))
+						else
+							for _, t in ipairs(left) do
+								if not sellingInst[t] then
+									sellingInst[t] = true
+									task.delay(0.25, function() sellingInst[t] = nil end)  -- 请求卡住也要重发
+									task.spawn(function()
+										pcall(function() SellTower:InvokeServer(t) end)
+										sellingInst[t] = nil
+									end)
+								end
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+end)
+
+--========================================================--
+-- 疯狂升级 (只升自己列表里的塔)
+--========================================================--
+
+local upgrading = {}  -- [塔实例] = true  (这个塔有升级请求还没返回)
+
+task.spawn(function()
+	while task.wait(UPGRADE_DELAY) do
+		pcall(function()
+			if not IsPinataMap() then return end
+
+			for _, tower in ipairs(MyTowers()) do
+				if not upgrading[tower] then
+					upgrading[tower] = true
+					task.spawn(function()
+						pcall(function() UpgradeTower:InvokeServer(tower) end)
+						upgrading[tower] = nil
+					end)
+				end
+			end
+		end)
+	end
+end)
+
+--========================================================--
+-- 疯狂对自己的 Meguna 开领域
+--   塔到 DOMAIN_MAX_LEVEL 级后停开; 检测不到等级时照常开
+--========================================================--
+
+-- 读塔的等级: 先看属性, 再看名为 Level/Upgrade/Tier 的数值子对象 (顶层 + 一层子对象)
+local function TowerLevel(tower)
+	if not tower then return nil end
+
+	for _, attr in ipairs({ "Level", "Upgrade", "Upgrades", "Tier", "Evolution" }) do
+		local ok, v = pcall(function() return tower:GetAttribute(attr) end)
+		if ok and type(v) == "number" then return v end
+	end
+
+	local function ValueOf(inst)
+		if inst and inst:IsA("ValueBase") and type(inst.Value) == "number" then
+			local n = string.lower(inst.Name)
+			if n == "level" or n == "upgrade" or n == "upgrades" or n == "tier" then
+				return inst.Value
+			end
+		end
+		return nil
+	end
+
+	for _, child in ipairs(tower:GetChildren()) do
+		local v = ValueOf(child)
+		if v then return v end
+	end
+	for _, child in ipairs(tower:GetChildren()) do
+		for _, sub in ipairs(child:GetChildren()) do
+			local v = ValueOf(sub)
+			if v then return v end
+		end
+	end
+
+	return nil
+end
+
+local function CanDomain(tower)
+	local lv = TowerLevel(tower)
+	-- 检测不到等级时照常开
+	return lv == nil or lv < DOMAIN_MAX_LEVEL
+end
+
+task.spawn(function()
+	local remote
+	while task.wait(DOMAIN_DELAY) do
+		pcall(function()
+			if not IsPinataMap() then return end
+
+			if not remote then
+				local r = ReplicatedStorage:FindFirstChild("Remotes")
+				r = r and r:FindFirstChild("Towers")
+				r = r and r:FindFirstChild(MEGUNA_NAME)
+				remote = r and r:FindFirstChild("DomainActive")
+			end
+			if not remote then return end
+
+			for _, t in ipairs(MyTowers()) do
+				if NameMatches(t.Name, MEGUNA_NAME) and CanDomain(t) then
+					pcall(function() remote:FireServer(t) end)
+				end
+			end
+		end)
+	end
+end)
+
+--========================================================--
+-- 结算界面 -> ExitGame (回大厅)
+--========================================================--
+
+local function IsEndScreenVisible()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local gg = pg and pg:FindFirstChild("GameGui")
+	local es = gg and gg:FindFirstChild("EndScreen")
+	if not es then return false end
+
+	local ok, v = pcall(function()
+		if es:IsA("LayerCollector") then return es.Enabled end
+		return es.Visible
+	end)
+	return ok and v == true
+end
+
+local function CallExitGame()
+	local events = ReplicatedStorage:FindFirstChild("Events")
+	local remote = events and events:FindFirstChild("ExitGame")
+	if not remote then return false end
+
+	pcall(function()
+		if remote:IsA("RemoteFunction") then
+			remote:InvokeServer()
+		else
+			remote:FireServer()
+		end
+	end)
+	return true
+end
+
+task.spawn(function()
+	local lastFire = 0
+	while task.wait(0.2) do
+		if IsInGame() and IsEndScreenVisible() then
+			if tick() - lastFire > 1 then
+				lastFire = tick()
+				print("[PinataStarter] 结算界面出现, 调用 ExitGame")
+				task.spawn(CallExitGame)
+			end
+		else
+			lastFire = 0
+		end
+	end
+end)
+
+--========================================================--
+-- 定时: 整点前进 Pinata, 打完 / 其余时间进第一个传送器
+--========================================================--
+
+local DONE_FILE = "PinataDoneEvent.txt"
+
+-- 返回: 当前活动的整点 (os.time 秒), 是否在窗口内, 距离整点秒数 (负数 = 还没到)
+local function EventInfo()
+	local t = os.time()
+	local ev = math.floor((t + PREP_SECONDS) / 3600) * 3600
+	local inWindow = (t - ev) <= AFTER_SECONDS
+	return ev, inWindow, ev - t
+end
+
+-- 这个整点的 Pinata 是否已经打过 (换服务器后靠文件记住)
+local function GetDone()
+	if environment.PinataDoneEvent == nil then
+		pcall(function()
+			if isfile and isfile(DONE_FILE) then
+				environment.PinataDoneEvent = tonumber(readfile(DONE_FILE)) or 0
+			end
+		end)
+	end
+	return environment.PinataDoneEvent
+end
+
+local function MarkDone(ev)
+	environment.PinataDoneEvent = ev
+	pcall(function()
+		if writefile then writefile(DONE_FILE, tostring(ev)) end
+	end)
+end
+
+local function WantPinata()
+	local ev, inWindow = EventInfo()
+	return inWindow and GetDone() ~= ev, ev
+end
+
+-- 进了 Pinata 图就记为这个整点已打过; 之后回大厅就去打普通关
+task.spawn(function()
+	local marked = false
+	while task.wait(1) do
+		if IsPinataMap() then
+			if not marked then
+				marked = true
+				local ev = EventInfo()
+				MarkDone(ev)
+				print("[PinataStarter] 已进入 Pinata, 记录本次整点")
+			end
+		else
+			marked = false
+		end
+	end
+end)
+
+--========================================================--
+-- 大厅: 走路 + 触发互动提示 (只在大厅走路, 局内放塔不走路)
+--========================================================--
+
+local LobbyState = { status = "等待中", target = nil, heldAt = 0, mode = nil, countText = "-" }
+
+local function GetRoot()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function GetHumanoid()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function FlatDist(a, b)
+	return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude
+end
+
+-- 走到某一点 (不 TP): 先寻路, 失败就直走; 卡住会跳
+local function WalkTo(goal, abort, timeout)
+	timeout = timeout or 45
+	local t0 = tick()
+
+	local function moveTo(pos, per)
+		local h, r = GetHumanoid(), GetRoot()
+		if not (h and r) then return false end
+		h:MoveTo(pos)
+
+		local start = tick()
+		local lastPos, lastCheck = r.Position, tick()
+		while tick() - start < per do
+			if abort and abort() then return false end
+			r = GetRoot()
+			if not r then return false end
+			if FlatDist(r.Position, pos) <= 3 then return true end
+
+			if tick() - lastCheck >= 1 then
+				if (r.Position - lastPos).Magnitude < 1 then
+					h.Jump = true
+					h:MoveTo(pos)
+				end
+				lastPos, lastCheck = r.Position, tick()
+			end
+			task.wait(0.1)
+		end
+		return false
+	end
+
+	local r = GetRoot()
+	if not r then return false end
+
+	local ok, path = pcall(function()
+		local p = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true })
+		p:ComputeAsync(r.Position, goal)
+		return p
+	end)
+
+	if ok and path and path.Status == Enum.PathStatus.Success then
+		for _, wp in ipairs(path:GetWaypoints()) do
+			if tick() - t0 > timeout then break end
+			if abort and abort() then return false end
+			if wp.Action == Enum.PathWaypointAction.Jump then
+				local h = GetHumanoid()
+				if h then h.Jump = true end
+			end
+			moveTo(wp.Position, 3)
+		end
+	end
+
+	return moveTo(goal, math.max(5, timeout - (tick() - t0)))
+end
+
+local function FindPrompt(elev)
+	return elev:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+local function PromptPosition(prompt)
+	local p = prompt.Parent
+	if p and p:IsA("BasePart") then return p.Position end
+	if p and p:IsA("Attachment") then return p.WorldPosition end
+	return nil
+end
+
+-- 走过去的目标点: 有互动提示就走到提示旁边, 否则走到传送器中心
+local function StandPosition(elev)
+	local prompt = FindPrompt(elev)
+	if prompt then
+		local pos = PromptPosition(prompt)
+		if pos then return pos end
+	end
+	local ok, pivot = pcall(function() return elev:GetPivot() end)
+	return ok and pivot and pivot.Position or nil
+end
+
+-- 激活 ProximityPrompt: 不模拟按键 / 鼠标 (点击会进不去)
+-- 优先 fireproximityprompt (先把长按时间设成 0); 没有这个函数就用 InputHoldBegin / InputHoldEnd
+local function ActivatePrompt(prompt)
+	if not prompt then return false end
+
+	pcall(function() prompt.HoldDuration = 0 end)
+
+	if typeof(fireproximityprompt) == "function" then
+		local ok = pcall(function() fireproximityprompt(prompt) end)
+		if ok then return true end
+	end
+
+	local ok = pcall(function()
+		prompt:InputHoldBegin()
+		task.wait(0.15)
+		prompt:InputHoldEnd()
+	end)
+	return ok
+end
+
+-- 读传送器人数: 返回 当前, 上限, 文字 (找不到返回 nil)
+local function ReadCount(elev)
+	local label
+	pcall(function() label = elev.Billboard.BillboardGui.Title.PlayerCount end)
+	if not label then
+		label = elev:FindFirstChild("PlayerCount", true)
+	end
+	if not label then return nil end
+
+	local ok, text = pcall(function() return label.Text end)
+	if not ok or type(text) ~= "string" then return nil end
+
+	text = text:gsub("<[^>]+>", "")
+	local cur, max = string.match(text, "(%d+)%s*/%s*(%d+)")
+	if not cur then return nil, nil, text end
+	return tonumber(cur), tonumber(max), text
+end
+
+local function IsFull(elev)
+	local cur, max = ReadCount(elev)
+	if not cur then return false end
+	return cur >= (max or 10)
+end
+
+local function GetPinataTeleporters()
+	local folder = Workspace:FindFirstChild("PinataTeleporters")
+	local list = {}
+	if not folder then return list end
+	for _, e in ipairs(folder:GetChildren()) do
+		if ReadCount(e) ~= nil or FindPrompt(e) then
+			table.insert(list, e)
+		end
+	end
+	return list
+end
+
+-- 整点前 PREP_SECONDS 秒: 不管在哪张图 (Pinata 图除外), 直接 leave 回大厅准备打 Pinata
+local function CallLeave()
+	local names = { "Leave", "LeaveGame", "ExitGame" }
+	local containers = { ReplicatedStorage:FindFirstChild("Events"), ReplicatedStorage:FindFirstChild("Remotes") }
+	for _, name in ipairs(names) do
+		for _, c in ipairs(containers) do
+			local remote = c and c:FindFirstChild(name)
+			if remote then
+				pcall(function()
+					if remote:IsA("RemoteFunction") then
+						remote:InvokeServer()
+					else
+						remote:FireServer()
+					end
+				end)
+				return true
+			end
+		end
+	end
+	return false
+end
+
+task.spawn(function()
+	while task.wait(1) do
+		pcall(function()
+			local want = WantPinata()
+			if want and IsInGame() and IsGameReady() and not IsPinataMap() then
+				LobbyState.status = "准备 Pinata · leave 回大厅"
+				task.spawn(CallLeave)
+			end
+		end)
+	end
+end)
+
+local function SetMode(mode)
+	if LobbyState.mode ~= mode then
+		LobbyState.mode = mode
+		LobbyState.target = nil
+		LobbyState.heldAt = 0
+	end
+end
+
+-- Pinata: 走到人数 < 10 的传送器, 用 ProximityPrompt 触发 (不模拟按键); 满人了就换另一个
+local PRESS_GRACE = 20     -- 第一次触发之后这么多秒内, 当作"已经进去了", 不会因为满人而换走
+local SKIP_SECONDS = 20    -- 被换掉的传送器这么久内不再选
+local WALK_TIMEOUT = 15    -- 走路最多这么久, 还没到就直接 TP 到传送器旁边
+
+local function PinataLobby()
+	if LobbyState.mode ~= "pinata" then
+		LobbyState.skip, LobbyState.pressedAt, LobbyState.firstPress = {}, {}, {}
+	end
+	SetMode("pinata")
+
+	local list = GetPinataTeleporters()
+	if #list == 0 then
+		LobbyState.status = "等待 PinataTeleporters"
+		return
+	end
+
+	local root = GetRoot()
+	if not root then LobbyState.status = "等待角色" return end
+
+	local function recentlyPressed(e)
+		local t = LobbyState.firstPress[e]
+		return t ~= nil and tick() - t < PRESS_GRACE
+	end
+
+	local target = LobbyState.target
+	if target and not target.Parent then target = nil end
+
+	-- 目标满人了, 而且不是刚触发过的 (自己可能就在里面) -> 换一个, 不管离得近不近
+	if target and IsFull(target) and not recentlyPressed(target) then
+		LobbyState.skip[target] = tick() + SKIP_SECONDS
+		LobbyState.firstPress[target] = nil
+		LobbyState.pressedAt[target] = nil
+		target = nil
+	end
+
+	if not target then
+		for _, e in ipairs(list) do
+			if (not IsFull(e)) and tick() >= (LobbyState.skip[e] or 0) then
+				target = e
+				break
+			end
+		end
+		if not target then
+			-- 没有可选的: 把已经不满的从跳过表里放出来, 下一轮重选
+			for e in pairs(LobbyState.skip) do
+				if not IsFull(e) then LobbyState.skip[e] = nil end
+			end
+			LobbyState.target = nil
+			LobbyState.status = "传送器都满了, 等待"
+			return
+		end
+		LobbyState.target = target
+		LobbyState.firstPress[target] = nil
+		LobbyState.pressedAt[target] = nil
+	end
+
+	local _, _, text = ReadCount(target)
+	LobbyState.countText = text or "-"
+
+	local pos = StandPosition(target)
+	if not pos then LobbyState.status = "找不到传送器位置" return end
+
+	-- 离得远: 先走过去; 走了 WALK_TIMEOUT 秒还没到 (卡住了) 就直接 TP 到传送器旁边
+	if FlatDist(root.Position, pos) > NEAR_DIST then
+		LobbyState.status = "走向 " .. target.Name
+		local chosen = target
+		WalkTo(pos, function()
+			return IsInGame() or (not WantPinata()) or LobbyState.target ~= chosen
+		end, WALK_TIMEOUT)
+
+		root = GetRoot()
+		if root and LobbyState.target == chosen and (not IsInGame()) and WantPinata()
+			and FlatDist(root.Position, pos) > NEAR_DIST then
+			LobbyState.status = "走不到, TP 到 " .. chosen.Name
+			pcall(function() root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end)
+		end
+		return
+	end
+
+	-- 在传送器旁边: 触发互动提示; 触发过之后每 HOLD_RETRY 秒还没进游戏就再触发一次
+	local prompt = FindPrompt(target)
+	local last = LobbyState.pressedAt[target] or 0
+	if last == 0 or tick() - last >= HOLD_RETRY then
+		if prompt and prompt.Enabled == false then
+			LobbyState.status = "互动不可用 · " .. target.Name
+			return
+		end
+		LobbyState.status = "互动 · " .. target.Name
+		LobbyState.pressedAt[target] = tick()
+		if not LobbyState.firstPress[target] then
+			LobbyState.firstPress[target] = tick()
+		end
+		if not ActivatePrompt(prompt) then
+			LobbyState.status = "找不到互动提示 · " .. target.Name
+		end
+	else
+		LobbyState.status = "已触发, 等待开始 · " .. target.Name
+	end
+end
+
+--========================================================--
+-- CULLING GAMES 大厅 (替换原来的 Teleporter1 流程)
+--   Workspace.CullingGamesTeleporters: 找空的 (Config.PlayerCount == 0) -> TP 到 Teleports.Entrance
+--   Remotes.CullingGamesTeleporters: Host -> ChooseStage(tp, false) · StartCountdown -> Start(tp) · Leave -> 清空
+--   进去之后不会重复 TP (只在不在传送器里 / 卡住超过 CG_STUCK 秒时才换一个)
+--========================================================--
+
+local CGL = { teleporter = nil, enteredAt = 0, connected = nil, lastIndex = 0 }
+local CG_STUCK = 25   -- 进了传送器这么久还没开始游戏 -> 换一个传送器
+
+local function GetCGRemote()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	return remotes and remotes:FindFirstChild("CullingGamesTeleporters")
+end
+
+local function GetCGTeleporters()
+	local folder = Workspace:FindFirstChild("CullingGamesTeleporters")
+	local result = {}
+	if not folder then return result end
+
+	for _, child in ipairs(folder:GetChildren()) do
+		if child:IsA("Model") then table.insert(result, child) end
+	end
+
+	table.sort(result, function(a, b)
+		return (tonumber(string.match(a.Name, "%d+")) or 0) < (tonumber(string.match(b.Name, "%d+")) or 0)
+	end)
+	return result
+end
+
+local function CGTeleporterEmpty(tp)
+	if not tp then return false end
+	local config = tp:FindFirstChild("Config")
+	local pc = config and config:FindFirstChild("PlayerCount")
+	if pc then return pc.Value == 0 end
+	return true
+end
+
+-- 人数: Billboard.BillboardGui.PlayerCount 文字 "x/4"; 返回 当前, 上限
+local function CGTeleporterCount(tp)
+	if not tp then return 0, 4 end
+	local label
+	pcall(function() label = tp.Billboard.BillboardGui.PlayerCount end)
+	if not label or not label:IsA("TextLabel") then return 0, 4 end
+	local text = label.Text
+	return tonumber(string.match(text, "^(%d+)")) or 0, tonumber(string.match(text, "/(%d+)")) or 4
+end
+
+local function GetNextEmptyCG()
+	local list = GetCGTeleporters()
+	if #list == 0 then return nil end
+	for i = 1, #list do
+		local index = ((CGL.lastIndex + i - 1) % #list) + 1
+		if CGTeleporterEmpty(list[index]) then
+			CGL.lastIndex = index
+			return list[index]
+		end
+	end
+	return nil
+end
+
+local function CGEntrance(tp)
+	local teleports = tp and tp:FindFirstChild("Teleports")
+	return teleports and teleports:FindFirstChild("Entrance")
+end
+
+local function ConnectCGRemote(remote)
+	if not remote or CGL.connected == remote then return end
+	CGL.connected = remote
+	print("[PinataStarter] CullingGamesTeleporters Remote connected")
+
+	local host = remote:FindFirstChild("Host")
+	local startCountdown = remote:FindFirstChild("StartCountdown")
+	local leave = remote:FindFirstChild("Leave")
+
+	if host and host:IsA("RemoteEvent") then
+		host.OnClientEvent:Connect(function(tp)
+			CGL.teleporter = tp
+			CGL.enteredAt = tick()
+			task.wait(0.3)
+
+			local r = GetCGRemote()
+			local choose = r and r:FindFirstChild("ChooseStage")
+			if choose and choose:IsA("RemoteEvent") then
+				pcall(function() choose:FireServer(tp, false) end)
+			end
+		end)
+	end
+
+	if startCountdown and startCountdown:IsA("RemoteEvent") then
+		startCountdown.OnClientEvent:Connect(function()
+			if not CGL.teleporter then return end
+			task.wait(0.2)
+
+			local r = GetCGRemote()
+			local start = r and r:FindFirstChild("Start")
+			if start and start:IsA("RemoteEvent") then
+				pcall(function() start:FireServer(CGL.teleporter) end)
+			end
+		end)
+	end
+
+	if leave and leave:IsA("RemoteEvent") then
+		leave.OnClientEvent:Connect(function()
+			CGL.teleporter = nil
+		end)
+	end
+end
+
+task.spawn(function()
+	while task.wait(0.5) do
+		local remote = GetCGRemote()
+		if remote then pcall(ConnectCGRemote, remote) end
+	end
+end)
+
+-- Culling Games 大厅一步
+local function CGLobby()
+	SetMode("cg")
+
+	local root = GetRoot()
+	if not root then LobbyState.status = "等待角色" return end
+
+	local tp = CGL.teleporter
+	if tp and not tp.Parent then tp = nil CGL.teleporter = nil end
+
+	-- 已经选了传送器: 不在入口附近 (被传走了) 或者卡太久没开始 -> 重新选
+	if tp then
+		local entrance = CGEntrance(tp)
+		local near = entrance and (root.Position - entrance.Position).Magnitude < 16
+		if (not near and tick() - CGL.enteredAt > 3) or tick() - CGL.enteredAt > CG_STUCK then
+			tp = nil
+			CGL.teleporter = nil
+		end
+	end
+
+	if not tp then
+		tp = GetNextEmptyCG()
+		if not tp then
+			LobbyState.target = nil
+			LobbyState.status = "没有空的 CG 传送器"
+			return
+		end
+
+		local entrance = CGEntrance(tp)
+		if not entrance then LobbyState.status = "找不到 Entrance · " .. tp.Name return end
+
+		pcall(function() root.CFrame = CFrame.new(entrance.Position + Vector3.new(0, 3, 0)) end)
+		CGL.teleporter = tp
+		CGL.enteredAt = tick()
+	end
+
+	LobbyState.target = tp
+	local c, m = CGTeleporterCount(tp)
+	LobbyState.countText = c .. "/" .. m
+	LobbyState.status = "Culling Games · " .. tp.Name
+
+	local remote = GetCGRemote()
+	if remote then
+		local tryStart = remote:FindFirstChild("TryToStart")
+		if tryStart and tryStart:IsA("RemoteEvent") then
+			pcall(function() tryStart:FireServer(tp) end)
+		end
+		local start = remote:FindFirstChild("Start")
+		if start and start:IsA("RemoteEvent") then
+			pcall(function() start:FireServer(tp) end)
+		end
+	end
+end
+
+local function LobbyStep()
+	if WantPinata() then
+		PinataLobby()
+	else
+		CGLobby()
+	end
+end
+
+task.spawn(function()
+	while task.wait(STEP_DELAY) do
+		if IsInGame() then
+			LobbyState.status = IsPinataMap() and "Pinata 游戏中" or "游戏中"
+			LobbyState.target = nil
+			LobbyState.mode = nil
+			LobbyState.countText = "-"
+		else
+			pcall(LobbyStep)
+		end
+	end
+end)
+
+--========================================================--
+-- PlayerGui.ScreenGui.Frame2.Exit 存在 -> 循环调用 ReplicatedStorage.Remotes.Elevator
+--========================================================--
+
+local EXIT_INTERVAL = 0.2
+
+local function ExitFrameExists()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pg then return false end
+	for _, sg in ipairs(pg:GetChildren()) do
+		if sg.Name == "ScreenGui" then
+			local f2 = sg:FindFirstChild("Frame2")
+			if f2 and f2:FindFirstChild("Exit") then return true end
+		end
+	end
+	return false
+end
+
+task.spawn(function()
+	while task.wait(EXIT_INTERVAL) do
+		pcall(function()
+			if not ExitFrameExists() then return end
+
+			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+			local elevator = remotes and remotes:FindFirstChild("Elevator")
+			if not elevator then return end
+
+			if elevator:IsA("RemoteFunction") then
+				task.spawn(function() pcall(function() elevator:InvokeServer() end) end)
+			else
+				elevator:FireServer()
+			end
+		end)
+	end
+end)
+
+--========================================================--
+-- 大厅卡住检测: 连续 REJOIN_SECONDS 秒没进游戏 -> 自动 rejoin
+--========================================================--
+
+local REJOIN_SECONDS = 180   -- 在大厅连续待这么久 (秒) 还没进游戏就 rejoin
+local TeleportService = game:GetService("TeleportService")
+local lobbySince = nil
+
+task.spawn(function()
+	while task.wait(1) do
+		if IsInGame() then
+			lobbySince = nil
+		else
+			lobbySince = lobbySince or tick()
+			local waited = tick() - lobbySince
+			if waited >= REJOIN_SECONDS then
+				print("[PinataStarter] 大厅超过 " .. REJOIN_SECONDS .. " 秒没进游戏, rejoin")
+				LobbyState.status = "卡住, rejoin"
+				lobbySince = tick() + 30   -- 防止重复触发: 给传送留 30 秒
+				pcall(function()
+					TeleportService:Teleport(game.PlaceId, LocalPlayer)
+				end)
+			end
+		end
+	end
+end)
+
+--========================================================--
+-- CULLING GAMES 局内 (Workspace.Map.Colony1~5) · 只认自己列表里的塔
+--  开局: HarvesterCurse x1 -> MiracleSorcerer x2
+--  之后: AmplifyingSorcerer x1 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
+--  King: 金币 >= 2400 就放 (任何时候, 没放过才放); 不再放 Gojo
+--  所有塔放同一个坐标 (按 Colony 取), 升级所有自己的塔
+--========================================================--
+
+local CG_KING_GOLD = 2400
+
+local CG = { openingComplete = false, upgradeEnabled = false, stopAll = false }
+
+local CG_TOWERS = {
+	HARVESTER = "HarvesterCurse", MIRACLE = "MiracleSorcerer", AMPLIFYING = "AmplifyingSorcerer",
+	KING = "KingOfCursesEvo", KOGANE = "Kogane",
+}
+local CG_NAMES = {
+	HARVESTER = "Harvester", MIRACLE = "Miracle", AMPLIFYING = "Amplifying", KING = "King", KOGANE = "Kogane",
+}
+local CG_FARM = {}   -- UI 用 (没有农场塔的概念)
+local CG_TARGET = { HARVESTER = 1, MIRACLE = 2, AMPLIFYING = 1, KING = 1, KOGANE = 1 }
+local CG_ORDER = { "HARVESTER", "MIRACLE", "AMPLIFYING", "KING", "KOGANE" }
+
+-- 每个 Colony 的放置坐标 (所有塔共用)
+local CG_POS = {
+	Colony1 = CFrame.new(12.42, 48.59, -119.27),
+	Colony2 = CFrame.new(-24.00, 34.64, -105.45),
+	Colony3 = CFrame.new(-9.71, 49.09, -108.17),
+	Colony4 = CFrame.new(-31.33, 39.92, -127.76),
+	Colony5 = CFrame.new(-14.18, 47.84, -134.53),
+}
+
+local function CurrentColony()
+	local map = Workspace:FindFirstChild("Map")
+	if not map then return nil end
+	for i = 1, 5 do
+		local name = "Colony" .. i
+		if map:FindFirstChild(name) then return name end
+	end
+	return nil
+end
+
+local function IsCullingGame()
+	return CurrentColony() ~= nil
+end
+
+local function CGPosition()
+	return CG_POS[CurrentColony() or "Colony1"] or CG_POS.Colony1
+end
+
+-- 塔名匹配: Amplifying 名字里带 "amplif"; King 认 KingOfCursesEvo 或 meguna 开头
+local function CGMatch(key, instName)
+	local n = string.lower(tostring(instName))
+	if key == "AMPLIFYING" then
+		return string.find(n, "amplif", 1, true) ~= nil
+	end
+	if key == "KING" then
+		return NameMatches(instName, CG_TOWERS.KING) or string.sub(n, 1, 6) == "meguna"
+	end
+	return NameMatches(instName, CG_TOWERS[key])
+end
+
+-- 自己列表里的、这个 key 的塔
+local function CGTowers(key)
+	local result = {}
+	for _, t in ipairs(MyTowers()) do
+		if CGMatch(key, t.Name) then table.insert(result, t) end
+	end
+	return result
+end
+
+local function CGLevel(tower)
+	local attr = tower:GetAttribute("Level")
+	if typeof(attr) == "number" then return attr end
+	local lv = tower:FindFirstChild("Level") or tower:FindFirstChild("level")
+	if lv and tonumber(lv.Value) then return tonumber(lv.Value) end
+	return tonumber(string.match(tower.Name, "%d+")) or 1
+end
+
+local function CGGold()
+	local g = LocalPlayer:FindFirstChild("Gold")
+	return g and tonumber(g.Value) or 0
+end
+
+-- 从 GetAllData 按名字取 uuid (不看有没有带, 带了的优先)
+local cgUUID, cgEq, cgFarmKey, cgLoaded, cgLast = {}, {}, nil, false, 0
+
+local function CGRefresh()
+	if tick() - cgLast < 3 then return end
+	cgLast = tick()
+
+	local ok, data = pcall(function() return GetAllData:InvokeServer() end)
+	if not ok or type(data) ~= "table" or type(data.Towers) ~= "table" then return end
+
+	local newUUID, newEq = {}, {}
+	for _, t in pairs(data.Towers) do
+		if type(t) == "table" and t.Name and t.UUID then
+			for key in pairs(CG_TOWERS) do
+				if CGMatch(key, t.Name) then
+					local eq = t.Equipped == true
+					if not newUUID[key] or (eq and not newEq[key]) then
+						newUUID[key] = t.UUID
+						newEq[key] = eq
+					end
+				end
+			end
+		end
+	end
+
+	cgUUID, cgEq, cgLoaded = newUUID, newEq, true
+end
+
+task.spawn(function()
+	while task.wait(1) do
+		if IsCullingGame() then pcall(CGRefresh) end
+	end
+end)
+
+local cgLastTry, cgFails, cgKingSeen = {}, {}, {}
+
+-- 放一个塔 (只认自己列表里的数量); force = true 时不走失败退避 (金币触发的 King)
+local function CGPlace(key, force)
+	if CG.stopAll or not cgLoaded then return false end
+
+	local towerName = CG_TOWERS[key]
+	if #CGTowers(key) >= (CG_TARGET[key] or 1) then return false end
+
+	-- Kogane 要等自己的 King 先放下 (再等一会让服务器把 Owner 配好)
+	local king
+	if key == "KOGANE" then
+		king = CGTowers("KING")[1]
+		if not king then
+			cgKingSeen.inst = nil
+			return false
+		end
+		if cgKingSeen.inst ~= king then
+			cgKingSeen.inst, cgKingSeen.at = king, tick()
+		end
+		if tick() - (cgKingSeen.at or 0) < KING_SETTLE then return false end
+	end
+
+	-- 刚发过放置请求, 等它出现在列表里
+	if tick() - (pendingPlace[towerName] or 0) < PLACE_GUARD then return false end
+
+	-- 放不了的 (没带 / 钱不够) 连续失败多次后退避
+	if not force then
+		local interval = ((cgFails[key] or 0) >= 5) and 3 or 0.2
+		if tick() - (cgLastTry[key] or 0) < interval then return false end
+	end
+	cgLastTry[key] = tick()
+
+	local uuid = cgUUID[key]
+	if key == "KOGANE" and not uuid then uuid = KOGANE_UUID end
+	if not uuid then return false end
+
+	local pos = CGPosition()
+	local ok, ret
+	if key == "KOGANE" then
+		ok, ret = pcall(function() return SpawnNewTower:InvokeServer(uuid, pos * KOGANE_ANGLES, king) end)
+	else
+		ok, ret = pcall(function() return SpawnNewTower:InvokeServer(uuid, pos) end)
+	end
+
+	if ok then NotePlaced(towerName, ret) end
+	if ok and ret then
+		cgFails[key] = 0
+		return true
+	end
+	cgFails[key] = (cgFails[key] or 0) + 1
+	return false
+end
+
+-- 金币快速检查: 金币 >= 2400 且自己还没放过 King -> 马上放 (任何时候)
+task.spawn(function()
+	while task.wait(0.03) do
+		pcall(function()
+			if not IsCullingGame() or CG.stopAll or not cgLoaded then return end
+			if #CGTowers("KING") >= 1 then return end
+			if CGGold() >= CG_KING_GOLD then
+				CGPlace("KING", true)
+			end
+		end)
+	end
+end)
+
+-- 放塔主循环
+task.spawn(function()
+	while task.wait(0.1) do
+		pcall(function()
+			if not IsCullingGame() then
+				CG.openingComplete, CG.upgradeEnabled = false, false
+				return
+			end
+			if CG.stopAll or not cgLoaded then return end
+
+			-- 开局: Harvester x1 -> Miracle x2
+			if #CGTowers("HARVESTER") < 1 then
+				CGPlace("HARVESTER")
+			elseif #CGTowers("MIRACLE") < 2 then
+				CGPlace("MIRACLE")
+			else
+				CG.openingComplete = true
+				CG.upgradeEnabled = true
+
+				-- Amplifying, 然后 Kogane (等自己的 King 出现后绑定它)
+				CGPlace("AMPLIFYING")
+				CGPlace("KOGANE")
+			end
+		end)
+	end
+end)
+
+-- 升级循环: 只升自己列表里的塔 (开局完成之后)
+local cgUpgrading = {}
+
+task.spawn(function()
+	while task.wait(UPGRADE_DELAY) do
+		pcall(function()
+			if not IsCullingGame() or CG.stopAll or not CG.upgradeEnabled then return end
+
+			for _, tower in ipairs(MyTowers()) do
+				if not cgUpgrading[tower] then
+					cgUpgrading[tower] = true
+					task.spawn(function()
+						pcall(function() UpgradeTower:InvokeServer(tower) end)
+						cgUpgrading[tower] = nil
+					end)
+				end
+			end
+		end)
+	end
+end)
+
+-- Modifiers: 每秒选一次 (和原 CG 脚本一样)
+task.spawn(function()
+	while task.wait(1) do
+		pcall(function()
+			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+			local culling = remotes and remotes:FindFirstChild("CullingGames")
+			local modifiers = culling and culling:FindFirstChild("ChooseModifiers")
+			if modifiers then
+				pcall(function() modifiers:FireServer(true) end)
+			end
+		end)
+	end
+end)
+
+--========================================================--
+-- UI
+--   大厅: Culling Games 传送器 / Pinata 传送器 两个框 (人数) + 下次刷新
+--   Culling Games: 带了的塔 / 放置的塔 / 局内信息
+--   Pinata: 走廊小地图 (Pinata 在上方往下走, 显示每个塔的位置 / 放置线 / 删除线) + 日志
+--   标题栏拖动; 右侧圆按钮 / RightControl 开关
+--========================================================--
+
+local uiOk, uiErr = pcall(function()
+	local UserInputService = game:GetService("UserInputService")
+
+	local C = {
+		bg     = Color3.fromRGB(12, 12, 16),
+		card   = Color3.fromRGB(20, 20, 27),
+		btn    = Color3.fromRGB(30, 30, 40),
+		line   = Color3.fromRGB(40, 40, 52),
+		text   = Color3.fromRGB(236, 236, 244),
+		sub    = Color3.fromRGB(135, 135, 154),
+		dim    = Color3.fromRGB(84, 84, 102),
+		green  = Color3.fromRGB(74, 222, 128),
+		red    = Color3.fromRGB(248, 113, 113),
+		amber  = Color3.fromRGB(251, 191, 36),
+		gray   = Color3.fromRGB(110, 110, 128),
+		accent = Color3.fromRGB(129, 140, 248),
+		rose   = Color3.fromRGB(244, 114, 182),
+		cyan   = Color3.fromRGB(34, 211, 238),
+	}
+
+	local function New(class, props, parent)
+		local obj = Instance.new(class)
+		for k, v in pairs(props) do obj[k] = v end
+		if parent then obj.Parent = parent end
+		return obj
+	end
+
+	local function Corner(parent, r) return New("UICorner", { CornerRadius = UDim.new(0, r) }, parent) end
+
+	local function Stroke(parent, color, thickness, transparency)
+		return New("UIStroke", {
+			Color = color, Thickness = thickness or 1, Transparency = transparency or 0,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, parent)
+	end
+
+	local function Pad(parent, l, t, r, b)
+		return New("UIPadding", {
+			PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t),
+			PaddingRight = UDim.new(0, r), PaddingBottom = UDim.new(0, b),
+		}, parent)
+	end
+
+	local function Label(parent, text, size, color, font, xalign)
+		return New("TextLabel", {
+			BackgroundTransparency = 1, Text = text, TextSize = size, TextColor3 = color,
+			Font = font or Enum.Font.GothamMedium,
+			TextXAlignment = xalign or Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}, parent)
+	end
+
+	local function Tween(obj, props, t)
+		pcall(function()
+			TweenService:Create(obj, TweenInfo.new(t or 0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props):Play()
+		end)
+	end
+
+	local function Fmt(s)
+		s = math.max(0, math.floor(s))
+		local h, m, sec = math.floor(s / 3600), math.floor((s % 3600) / 60), s % 60
+		if h > 0 then return string.format("%d:%02d:%02d", h, m, sec) end
+		return string.format("%d:%02d", m, sec)
+	end
+
+	local function Commas(n)
+		local s = tostring(math.floor(tonumber(n) or 0))
+		local f = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+		return (f:gsub("^,", ""))
+	end
+
+	local function GetGuiParent()
+		local ok, g = pcall(function() return gethui and gethui() end)
+		if ok and g then return g end
+		ok, g = pcall(function() return game:GetService("CoreGui") end)
+		if ok and g then return g end
+		return LocalPlayer:WaitForChild("PlayerGui")
+	end
+
+	pcall(function()
+		local old = GetGuiParent():FindFirstChild("PinataStarterUI")
+		if old then old:Destroy() end
+	end)
+
+	local Gui = New("ScreenGui", {
+		Name = "PinataStarterUI", ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999, IgnoreGuiInset = true,
+	})
+	Gui.Parent = GetGuiParent()
+
+	--------------------------------------------------------
+	-- 主面板
+	--------------------------------------------------------
+	local Main = New("Frame", {
+		Name = "Main", Size = UDim2.new(0, 324, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		Position = UDim2.new(0, 24, 0.5, -230), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+	}, Gui)
+	Corner(Main, 18)
+	Stroke(Main, C.line, 1, 0.05)
+	Pad(Main, 12, 12, 12, 12)
+	New("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, Main)
+
+	-- 标题栏
+	local Header = New("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = 1 }, Main)
+	local Dot = New("Frame", {
+		Size = UDim2.new(0, 8, 0, 8), Position = UDim2.new(0, 2, 0.5, -4),
+		BackgroundColor3 = C.gray, BorderSizePixel = 0,
+	}, Header)
+	Corner(Dot, 4)
+	local Title = Label(Header, "Pinata Starter", 15, C.text, Enum.Font.GothamBold)
+	Title.Size = UDim2.new(0.55, 0, 1, 0)
+	Title.Position = UDim2.new(0, 18, 0, 0)
+	local Badge = Label(Header, "WAIT", 10, C.gray, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+	Badge.AnchorPoint = Vector2.new(1, 0.5)
+	Badge.Position = UDim2.new(1, 0, 0.5, 0)
+	Badge.Size = UDim2.new(0.45, 0, 1, 0)
+
+	local Status = Label(Main, "-", 11, C.sub, Enum.Font.Gotham)
+	Status.Size = UDim2.new(1, 0, 0, 14)
+	Status.TextTruncate = Enum.TextTruncate.AtEnd
+	Status.LayoutOrder = 2
+
+	local function Card(parent, order, h)
+		local f = New("Frame", {
+			Size = UDim2.new(1, 0, 0, h or 0),
+			AutomaticSize = h and Enum.AutomaticSize.None or Enum.AutomaticSize.Y,
+			BackgroundColor3 = C.card, BorderSizePixel = 0, LayoutOrder = order,
+		}, parent)
+		Corner(f, 12)
+		Stroke(f, C.line, 1, 0.4)
+		return f
+	end
+
+	local function Page(order)
+		local p = New("Frame", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1, LayoutOrder = order, Visible = false,
+		}, Main)
+		New("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+		return p
+	end
+
+	local function InfoRow(parent, caption, order, y)
+		local r = New("Frame", {
+			Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, LayoutOrder = order,
+		}, parent)
+		local k = Label(r, caption, 11, C.sub, Enum.Font.Gotham)
+		k.Size = UDim2.new(0.42, 0, 1, 0)
+		local v = Label(r, "-", 12, C.text, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+		v.AnchorPoint = Vector2.new(1, 0)
+		v.Position = UDim2.new(1, 0, 0, 0)
+		v.Size = UDim2.new(0.58, 0, 1, 0)
+		v.TextTruncate = Enum.TextTruncate.AtEnd
+		return v
+	end
+
+	--------------------------------------------------------
+	-- 下次 Pinata 刷新 (所有页面都显示)
+	--------------------------------------------------------
+	local Clock = Card(Main, 3, 78)
+	local ClockCap = Label(Clock, string.format("NEXT PINATA · 每整点 · 提前 %d 分钟准备 · %d 分钟后消失",
+		math.floor(PREP_SECONDS / 60), math.floor(AFTER_SECONDS / 60)), 9, C.dim, Enum.Font.GothamBold)
+	ClockCap.Position = UDim2.new(0, 12, 0, 8)
+	ClockCap.Size = UDim2.new(1, -24, 0, 12)
+	ClockCap.TextTruncate = Enum.TextTruncate.AtEnd
+
+	local ClockTime = Label(Clock, "--:--", 26, C.text, Enum.Font.GothamBold)
+	ClockTime.Position = UDim2.new(0, 12, 0, 22)
+	ClockTime.Size = UDim2.new(0, 100, 0, 32)
+
+	local ClockPhase = Label(Clock, "-", 12, C.accent, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+	ClockPhase.AnchorPoint = Vector2.new(1, 0)
+	ClockPhase.Position = UDim2.new(1, -12, 0, 24)
+	ClockPhase.Size = UDim2.new(1, -124, 0, 16)
+
+	local ClockCount = Label(Clock, "-", 11, C.sub, Enum.Font.Gotham, Enum.TextXAlignment.Right)
+	ClockCount.AnchorPoint = Vector2.new(1, 0)
+	ClockCount.Position = UDim2.new(1, -12, 0, 40)
+	ClockCount.Size = UDim2.new(1, -124, 0, 14)
+
+	local BarBg = New("Frame", {
+		Size = UDim2.new(1, -24, 0, 5), Position = UDim2.new(0, 12, 0, 62),
+		BackgroundColor3 = C.btn, BorderSizePixel = 0,
+	}, Clock)
+	Corner(BarBg, 3)
+	local BarFill = New("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = C.accent, BorderSizePixel = 0 }, BarBg)
+	Corner(BarFill, 3)
+
+	--------------------------------------------------------
+	-- 页面: 大厅
+	--------------------------------------------------------
+	local LobbyPage = Page(4)
+
+	local BoxRow = New("Frame", { Size = UDim2.new(1, 0, 0, 84), BackgroundTransparency = 1, LayoutOrder = 1 }, LobbyPage)
+
+	local function MakeBox(xs, xo, caption)
+		local f = New("Frame", {
+			Size = UDim2.new(0.5, -4, 1, 0), Position = UDim2.new(xs, xo, 0, 0),
+			BackgroundColor3 = C.card, BorderSizePixel = 0,
+		}, BoxRow)
+		Corner(f, 12)
+		local st = Stroke(f, C.line, 1, 0.3)
+		local cap = Label(f, caption, 10, C.sub, Enum.Font.GothamBold)
+		cap.Position = UDim2.new(0, 12, 0, 8)
+		cap.Size = UDim2.new(1, -24, 0, 12)
+		local big = Label(f, "-", 26, C.text, Enum.Font.GothamBold)
+		big.Position = UDim2.new(0, 12, 0, 22)
+		big.Size = UDim2.new(1, -24, 0, 32)
+		local sub = Label(f, "-", 11, C.sub, Enum.Font.Gotham)
+		sub.Position = UDim2.new(0, 12, 0, 58)
+		sub.Size = UDim2.new(1, -24, 0, 16)
+		sub.TextTruncate = Enum.TextTruncate.AtEnd
+		return big, sub, st
+	end
+
+	local T1Big, T1Sub, T1Stroke = MakeBox(0, 0, "CULLING GAMES")
+	local PTBig, PTSub, PTStroke = MakeBox(0.5, 4, "PINATA TELEPORTER")
+
+	local ChipCard = Card(LobbyPage, 2)
+	Pad(ChipCard, 12, 10, 12, 10)
+	New("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, ChipCard)
+	local ChipTitle = Label(ChipCard, "Pinata 传送器", 11, C.sub, Enum.Font.GothamBold)
+	ChipTitle.Size = UDim2.new(1, 0, 0, 14)
+	ChipTitle.LayoutOrder = 1
+	local ChipGrid = New("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1, LayoutOrder = 2,
+	}, ChipCard)
+	New("UIGridLayout", {
+		CellSize = UDim2.new(0.2, -4, 0, 24), CellPadding = UDim2.new(0, 4, 0, 4),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, ChipGrid)
+
+	local chips, chipSig = {}, ""
+
+	local LobbyInfo = Card(LobbyPage, 3)
+	Pad(LobbyInfo, 12, 8, 12, 8)
+	New("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, LobbyInfo)
+	local VMode = InfoRow(LobbyInfo, "当前目标", 1)
+	local VStay = InfoRow(LobbyInfo, "大厅停留 / 自动 rejoin", 2)
+
+	--------------------------------------------------------
+	-- 页面: Culling Games
+	--------------------------------------------------------
+	local CGPage = Page(5)
+
+	local JInfo = Card(CGPage, 1)
+	Pad(JInfo, 12, 8, 12, 8)
+	New("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, JInfo)
+	local JWave = InfoRow(JInfo, "Wave", 1)
+	local JTime = InfoRow(JInfo, "时间", 2)
+	local JGold = InfoRow(JInfo, "Gold", 3)
+	local JPlayers = InfoRow(JInfo, "服务器玩家", 4)
+	local JPhase = InfoRow(JInfo, "阶段", 5)
+	local JFarm = InfoRow(JInfo, "King 触发金币", 6)
+
+	local JTiles = Card(CGPage, 2)
+	Pad(JTiles, 12, 10, 12, 10)
+	New("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, JTiles)
+	local JTilesTitle = Label(JTiles, "塔", 11, C.sub, Enum.Font.GothamBold)
+	JTilesTitle.Size = UDim2.new(1, 0, 0, 14)
+	JTilesTitle.LayoutOrder = 1
+	local JGrid = New("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1, LayoutOrder = 2,
+	}, JTiles)
+	New("UIGridLayout", {
+		CellSize = UDim2.new(0.5, -4, 0, 42), CellPadding = UDim2.new(0, 8, 0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, JGrid)
+
+	local tiles = {}
+	for i, key in ipairs(CG_ORDER) do
+		local f = New("Frame", { BackgroundColor3 = C.btn, BorderSizePixel = 0, LayoutOrder = i }, JGrid)
+		Corner(f, 9)
+		local fs = Stroke(f, C.line, 1, 0.5)
+		local dot = New("Frame", {
+			Size = UDim2.new(0, 6, 0, 6), Position = UDim2.new(0, 9, 0, 10),
+			BackgroundColor3 = C.gray, BorderSizePixel = 0,
+		}, f)
+		Corner(dot, 3)
+		local nm = Label(f, CG_NAMES[key], 11, C.text, Enum.Font.GothamBold)
+		nm.Position = UDim2.new(0, 20, 0, 4)
+		nm.Size = UDim2.new(1, -52, 0, 14)
+		nm.TextTruncate = Enum.TextTruncate.AtEnd
+		local st = Label(f, "-", 10, C.sub, Enum.Font.Gotham)
+		st.Position = UDim2.new(0, 10, 0, 22)
+		st.Size = UDim2.new(1, -16, 0, 14)
+		st.TextTruncate = Enum.TextTruncate.AtEnd
+		local cnt = Label(f, "", 14, C.text, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+		cnt.AnchorPoint = Vector2.new(1, 0)
+		cnt.Position = UDim2.new(1, -8, 0, 3)
+		cnt.Size = UDim2.new(0, 40, 0, 16)
+		tiles[key] = { frame = f, stroke = fs, dot = dot, name = nm, state = st, count = cnt }
+	end
+
+	--------------------------------------------------------
+	-- 页面: Pinata (单条道路小地图 + 信息 + 日志)
+	--------------------------------------------------------
+	local PinataPage = Page(6)
+
+	local COR_W, COR_H = 124, 232
+	local MapCard = Card(PinataPage, 1, COR_H + 38)
+
+	local MapTitle = Label(MapCard, "ROAD  ·  Pinata 从上往下走", 10, C.sub, Enum.Font.GothamBold)
+	MapTitle.Position = UDim2.new(0, 12, 0, 8)
+	MapTitle.Size = UDim2.new(1, -24, 0, 12)
+
+	local Corridor = New("Frame", {
+		Size = UDim2.new(0, COR_W, 0, COR_H), Position = UDim2.new(0, 12, 0, 24),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0, ClipsDescendants = true,
+	}, MapCard)
+	Corner(Corridor, 10)
+	Stroke(Corridor, C.line, 1, 0.2)
+
+	-- 一条道路: Pinata 从最上方沿 X 轴往下走; 所有塔都在这条路上 (Y / Z 固定, 只有 X 不同)
+	--   同一高度的塔在路面上左右排开, 只是为了不重叠, 不代表真实的左右位置
+	local ROAD_W = 78
+	local Road = New("Frame", {
+		Size = UDim2.new(0, ROAD_W, 1, 0), AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 0), BackgroundColor3 = C.card, BorderSizePixel = 0, ZIndex = 1,
+	}, Corridor)
+	Stroke(Road, C.line, 1, 0.35)
+	-- 路中间的虚线
+	for i = 0, 22 do
+		New("Frame", {
+			Size = UDim2.new(0, 2, 0, 7), AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, i * 11 + 3), BackgroundColor3 = C.line,
+			BackgroundTransparency = 0.45, BorderSizePixel = 0, ZIndex = 1,
+		}, Corridor)
+	end
+	local RoadTop = Label(Corridor, "▼ START", 8, C.dim, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	RoadTop.Size = UDim2.new(1, 0, 0, 10)
+	RoadTop.Position = UDim2.new(0, 0, 0, 1)
+	RoadTop.ZIndex = 2
+	local RoadEnd = Label(Corridor, "END", 8, C.dim, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	RoadEnd.Size = UDim2.new(1, 0, 0, 10)
+	RoadEnd.Position = UDim2.new(0, 0, 1, -11)
+	RoadEnd.ZIndex = 2
+
+	-- 塔在路面上的横向位置 (占 ROAD_W 的比例换算到走廊宽度)
+	local function RoadX(frac) return 0.5 + (frac - 0.5) * (ROAD_W - 22) / COR_W end
+	local LANE = {
+		MiracleSorcerer = RoadX(0.15), HarvesterCurse = RoadX(0.85),
+		KingOfCursesEvo = RoadX(0.0), Kogane = RoadX(0.5), AmplifyingSorcerer = RoadX(1.0),
+	}
+	local TAG = { MiracleSorcerer = "Mi", HarvesterCurse = "Ha", KingOfCursesEvo = "Ki", Kogane = "Ko", AmplifyingSorcerer = "Am" }
+
+	-- 顶部 / 底部 X 刻度
+	local AxisTop = Label(MapCard, "", 9, C.dim, Enum.Font.Gotham, Enum.TextXAlignment.Left)
+	AxisTop.Position = UDim2.new(0, 14, 0, COR_H + 26)
+	AxisTop.Size = UDim2.new(0, 60, 0, 10)
+	local AxisBottom = Label(MapCard, "", 9, C.dim, Enum.Font.Gotham, Enum.TextXAlignment.Right)
+	AxisBottom.Position = UDim2.new(0, 12 + COR_W - 70, 0, COR_H + 26)
+	AxisBottom.Size = UDim2.new(0, 66, 0, 10)
+
+	-- Pinata 标记
+	local PinataMark = New("Frame", {
+		Size = UDim2.new(0, 22, 0, 22), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0, 12), BackgroundColor3 = C.amber, BorderSizePixel = 0,
+		Visible = false, ZIndex = 5,
+	}, Corridor)
+	Corner(PinataMark, 11)
+	Stroke(PinataMark, C.bg, 2, 0)
+	local PinataTxt = Label(PinataMark, "P", 12, C.bg, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	PinataTxt.Size = UDim2.new(1, 0, 1, 0)
+	PinataTxt.ZIndex = 6
+
+	-- 每组: 放置线 (绿) + 删除线 (红)
+	local lines = {}
+	for i, g in ipairs(GROUPS) do
+		local place = New("Frame", {
+			Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = C.green, BackgroundTransparency = 0.2,
+			BorderSizePixel = 0, Visible = false, ZIndex = 2,
+		}, Corridor)
+		local placeLbl = Label(Corridor, "放 " .. g.short, 9, C.green, Enum.Font.GothamBold)
+		placeLbl.Size = UDim2.new(0, 30, 0, 11)
+		placeLbl.Visible = false
+		placeLbl.ZIndex = 3
+
+		local del = New("Frame", {
+			Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = C.red, BackgroundTransparency = 0.15,
+			BorderSizePixel = 0, Visible = false, ZIndex = 2,
+		}, Corridor)
+		local delLbl = Label(Corridor, "删 " .. g.short, 9, C.red, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+		delLbl.Size = UDim2.new(0, 30, 0, 11)
+		delLbl.Visible = false
+		delLbl.ZIndex = 3
+
+		lines[i] = { place = place, placeLbl = placeLbl, del = del, delLbl = delLbl }
+	end
+
+	local dots = {}   -- [塔实例] = { frame, label }
+	local mapTop, mapBottom = nil, nil
+
+	-- 右侧信息
+	local SideInfo = New("Frame", {
+		Position = UDim2.new(0, 12 + COR_W + 12, 0, 24), Size = UDim2.new(1, -(12 + COR_W + 12 + 12), 0, COR_H),
+		BackgroundTransparency = 1,
+	}, MapCard)
+	New("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, SideInfo)
+
+	local function SideRow(caption, order)
+		local r = New("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = order }, SideInfo)
+		local k = Label(r, caption, 9, C.dim, Enum.Font.GothamBold)
+		k.Size = UDim2.new(1, 0, 0, 11)
+		local v = Label(r, "-", 12, C.text, Enum.Font.GothamBold)
+		v.Position = UDim2.new(0, 0, 0, 12)
+		v.Size = UDim2.new(1, 0, 0, 15)
+		v.TextTruncate = Enum.TextTruncate.AtEnd
+		return v
+	end
+
+	local SPinata = SideRow("PINATA X", 1)
+	local SStarterDel = SideRow("STARTER · 距删除", 2)
+	local SMegunaDel = SideRow("MEGUNA · 距删除", 3)
+	local SStarterState = SideRow("STARTER · 状态", 4)
+	local SMegunaState = SideRow("MEGUNA · 状态", 5)
+	local SOffset = SideRow("偏移 (固定)", 6)
+
+	-- 日志
+	local LogCard = Card(PinataPage, 2)
+	Pad(LogCard, 12, 8, 12, 8)
+	New("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, LogCard)
+	local LogTitle = Label(LogCard, "日志 · 什么时候放 / 什么时候删", 10, C.sub, Enum.Font.GothamBold)
+	LogTitle.Size = UDim2.new(1, 0, 0, 14)
+	LogTitle.LayoutOrder = 0
+	local logRows = {}
+	for i = 1, 6 do
+		local r = Label(LogCard, "", 11, C.sub, Enum.Font.Gotham)
+		r.Size = UDim2.new(1, 0, 0, 14)
+		r.TextTruncate = Enum.TextTruncate.AtEnd
+		r.LayoutOrder = i
+		logRows[i] = r
+	end
+
+	--------------------------------------------------------
+	-- 页面: 其他地图
+	--------------------------------------------------------
+	local OtherPage = Page(7)
+	local OtherCard = Card(OtherPage, 1, 44)
+	local OtherLbl = Label(OtherCard, "其他地图 · 不放塔", 12, C.sub, Enum.Font.GothamMedium, Enum.TextXAlignment.Center)
+	OtherLbl.Size = UDim2.new(1, 0, 1, 0)
+
+	--------------------------------------------------------
+	-- 刷新逻辑
+	--------------------------------------------------------
+	local function SetBadge(text, color)
+		Badge.Text = text
+		Tween(Badge, { TextColor3 = color })
+		Tween(Dot, { BackgroundColor3 = color })
+	end
+
+	local function RefreshClock()
+		local now = os.time()
+		local ev, inWin = EventInfo()
+		local done = GetDone() == ev
+		local target, phase, color, frac = ev, "", C.sub, 0
+
+		if inWin and not done then
+			if now < ev then
+				phase, color = "准备中", C.amber
+			else
+				phase, color = "进行中 · 剩 " .. Fmt(ev + AFTER_SECONDS - now), C.green
+			end
+			frac = math.clamp((now - (ev - PREP_SECONDS)) / (PREP_SECONDS + AFTER_SECONDS), 0, 1)
+		else
+			target = ev + 3600
+			phase = (inWin and done) and "本次已打过" or "等待下次"
+			color = (inWin and done) and C.green or C.sub
+		end
+
+		ClockTime.Text = os.date("%H:%M", target)
+		ClockPhase.Text = phase
+		ClockPhase.TextColor3 = color
+		ClockCount.Text = (target > now) and ("还有 " .. Fmt(target - now)) or "已到点"
+		Tween(BarFill, { Size = UDim2.new(frac, 0, 1, 0), BackgroundColor3 = color }, 0.3)
+	end
+
+	local function RefreshLobby()
+		-- Culling Games 传送器
+		local cgList = GetCGTeleporters()
+		if #cgList > 0 then
+			local freeN = 0
+			for _, e in ipairs(cgList) do
+				if CGTeleporterEmpty(e) then freeN = freeN + 1 end
+			end
+			local cur = (LobbyState.mode == "cg") and LobbyState.target or nil
+			if cur and cur.Parent then
+				local c, m = CGTeleporterCount(cur)
+				T1Big.Text = c .. "/" .. m
+				T1Sub.Text = cur.Name .. " · 已选 · " .. freeN .. " 个空"
+				T1Sub.TextColor3 = C.accent
+				T1Big.TextColor3 = C.text
+				Tween(T1Stroke, { Color = C.accent, Transparency = 0.2 })
+			else
+				T1Big.Text = freeN .. "/" .. #cgList
+				T1Sub.Text = freeN .. " 个空 · 共 " .. #cgList .. " 个"
+				T1Sub.TextColor3 = freeN > 0 and C.green or C.gray
+				T1Big.TextColor3 = freeN > 0 and C.green or C.text
+				Tween(T1Stroke, { Color = C.line, Transparency = 0.3 })
+			end
+		else
+			T1Big.Text, T1Sub.Text = "-", "等待 CullingGamesTeleporters"
+			T1Sub.TextColor3 = C.gray
+		end
+
+		-- Pinata 传送器
+		local list = GetPinataTeleporters()
+		local sumCur, sumMax, free = 0, 0, 0
+		for _, e in ipairs(list) do
+			local cur, max = ReadCount(e)
+			if cur then
+				sumCur = sumCur + cur
+				sumMax = sumMax + (max or 10)
+				if cur < (max or 10) then free = free + 1 end
+			end
+		end
+
+		local ptTarget = LobbyState.mode == "pinata" and LobbyState.target or nil
+		if ptTarget and ptTarget.Parent then
+			local _, _, text = ReadCount(ptTarget)
+			PTBig.Text = text or "-"
+			PTSub.Text = ptTarget.Name .. " · 已选 · " .. free .. " 个可进"
+			PTSub.TextColor3 = C.accent
+			Tween(PTStroke, { Color = C.accent, Transparency = 0.2 })
+		else
+			PTBig.Text = #list > 0 and (sumCur .. "/" .. sumMax) or "-"
+			PTSub.Text = #list > 0 and (free .. " / " .. #list .. " 个可进") or "等待 PinataTeleporters"
+			PTSub.TextColor3 = free > 0 and C.green or C.gray
+			Tween(PTStroke, { Color = C.line, Transparency = 0.3 })
+		end
+		PTBig.TextColor3 = C.text
+
+		-- 小格子
+		local names = {}
+		for _, e in ipairs(list) do table.insert(names, e.Name) end
+		local sig = table.concat(names, ",")
+		if sig ~= chipSig then
+			chipSig = sig
+			for _, c in pairs(chips) do c.frame:Destroy() end
+			chips = {}
+			for i, e in ipairs(list) do
+				local f = New("Frame", { BackgroundColor3 = C.btn, BorderSizePixel = 0, LayoutOrder = i }, ChipGrid)
+				Corner(f, 7)
+				local fs = Stroke(f, C.line, 1, 0.6)
+				local l = Label(f, "", 10, C.text, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+				l.Size = UDim2.new(1, 0, 1, 0)
+				chips[e] = { frame = f, stroke = fs, label = l, idx = i }
+			end
+		end
+		ChipTitle.Text = "Pinata 传送器 · " .. #list .. " 个"
+		for e, c in pairs(chips) do
+			if e.Parent then
+				local cur, max = ReadCount(e)
+				c.label.Text = c.idx .. " · " .. (cur and (cur .. "/" .. (max or 10)) or "-")
+				local color = C.green
+				if ptTarget == e then color = C.accent
+				elseif cur and cur >= (max or 10) then color = C.gray end
+				c.label.TextColor3 = color
+				Tween(c.stroke, { Color = color }, 0.15)
+			end
+		end
+
+		VMode.Text = WantPinata() and "Pinata 传送器" or "Culling Games"
+		VMode.TextColor3 = WantPinata() and C.amber or C.text
+		VStay.Text = lobbySince and (Fmt(tick() - lobbySince) .. " / " .. Fmt(REJOIN_SECONDS)) or "-"
+	end
+
+	local function RefreshCG()
+		local wave = "-"
+		pcall(function()
+			local info = Workspace:FindFirstChild("Info")
+			local w = info and info:FindFirstChild("Wave")
+			if w then wave = tostring(w.Value) end
+		end)
+		JWave.Text = wave
+
+		local timer = "-"
+		pcall(function()
+			local info = Workspace:FindFirstChild("Info")
+			local t = info and info:FindFirstChild("Time")
+			local tm = t and t:FindFirstChild("Timer")
+			if tm then
+				local v = tm.Value
+				timer = type(v) == "number" and Fmt(v) or tostring(v)
+			end
+		end)
+		JTime.Text = timer
+
+		pcall(function()
+			local g = LocalPlayer:FindFirstChild("Gold")
+			JGold.Text = g and Commas(g.Value) or "-"
+		end)
+
+		local pn = #Players:GetPlayers()
+		JPlayers.Text = tostring(pn)
+		JPlayers.TextColor3 = pn > 1 and C.amber or C.text
+
+		if CG.stopAll then
+			JPhase.Text, JPhase.TextColor3 = "STOPPED", C.red
+		elseif not cgLoaded then
+			JPhase.Text, JPhase.TextColor3 = "读取塔数据…", C.gray
+		elseif not CG.openingComplete then
+			JPhase.Text, JPhase.TextColor3 = "开局: Harvester ×1 → Miracle ×2", C.amber
+		else
+			JPhase.Text, JPhase.TextColor3 = "Amplifying → Kogane · 全部升级", C.green
+		end
+
+		do
+			local gold = CGGold()
+			if #CGTowers("KING") >= 1 then
+				JFarm.Text, JFarm.TextColor3 = "King 已放置", C.green
+			else
+				JFarm.Text = string.format("%s / %s", Commas(gold), Commas(CG_KING_GOLD))
+				JFarm.TextColor3 = gold >= CG_KING_GOLD and C.amber or C.text
+			end
+		end
+
+		local eqTotal, placedTotal = 0, 0
+		for key, u in pairs(tiles) do
+			local base = CG_TOWERS[key]
+			local list = CGTowers(key)
+			local levels = {}
+			for _, t in ipairs(list) do table.insert(levels, CGLevel(t)) end
+			table.sort(levels)
+
+			local eq
+			if CG_FARM[key] then eq = (cgFarmKey == key) else eq = cgEq[key] == true end
+			if eq then eqTotal = eqTotal + 1 end
+			placedTotal = placedTotal + #list
+
+			local target = CG_TARGET[key] or 1
+			local color, state
+			if #list >= target then
+				color = C.green
+			elseif #list > 0 then
+				color = C.amber
+			elseif eq then
+				color = C.accent
+			else
+				color = C.gray
+			end
+
+			local lv = ""
+			if #levels > 0 then
+				local parts = {}
+				for _, l in ipairs(levels) do table.insert(parts, "Lv" .. l) end
+				lv = table.concat(parts, "｜")
+			end
+			state = (eq and "已带" or (CG_FARM[key] and "非当前农场" or "未带")) .. (lv ~= "" and (" · " .. lv) or " · 未放置")
+
+			u.state.Text = state
+			u.state.TextColor3 = (#list > 0) and C.accent or (eq and C.sub or C.dim)
+			u.name.TextColor3 = (eq or #list > 0) and C.text or C.dim
+			u.count.Text = #list .. "/" .. target
+			u.count.TextColor3 = color
+			Tween(u.dot, { BackgroundColor3 = color })
+			Tween(u.stroke, { Color = color, Transparency = (#list > 0) and 0.35 or 0.7 })
+		end
+		JTilesTitle.Text = string.format("塔 · 带了 %d · 已放 %d (自己的)", eqTotal, placedTotal)
+	end
+
+	-- Y: X 越大越靠上 (Pinata 从上往下走)
+	local function MapY(x)
+		return (mapTop - x) / (mapTop - mapBottom) * COR_H
+	end
+
+	local function RefreshPinata()
+		local px = lastPinataX
+
+		-- 地图范围
+		if not px then
+			mapTop, mapBottom = nil, nil
+			PinataMark.Visible = false
+			for _, l in ipairs(lines) do
+				l.place.Visible, l.placeLbl.Visible, l.del.Visible, l.delLbl.Visible = false, false, false, false
+			end
+		else
+			if not mapTop then
+				mapTop = px + 14
+				mapBottom = mapTop - MAP_SPAN
+			end
+			local function Include(x)
+				if x + 10 > mapTop then mapTop = x + 10 end
+				if x - 10 < mapBottom then mapBottom = x - 10 end
+			end
+			Include(px)
+			for _, g in ipairs(GROUPS) do
+				if g.anchor then
+					Include(g.anchor.X)
+					Include(DeleteX(g))
+				end
+			end
+
+			PinataMark.Visible = true
+			PinataMark.Position = UDim2.new(0.5, 0, 0, math.clamp(MapY(px), 11, COR_H - 11))
+
+			for i, g in ipairs(GROUPS) do
+				local l = lines[i]
+				if g.anchor then
+					local py, dy = MapY(g.anchor.X), MapY(DeleteX(g))
+					l.place.Visible, l.placeLbl.Visible = true, true
+					l.place.Position = UDim2.new(0, 0, 0, py - 1)
+					l.placeLbl.Position = UDim2.new(0, 3, 0, math.clamp(py - 12, 0, COR_H - 11))
+					l.del.Visible, l.delLbl.Visible = true, true
+					l.del.Position = UDim2.new(0, 0, 0, dy - 1)
+					l.delLbl.Position = UDim2.new(1, -33, 0, math.clamp(dy - 12, 0, COR_H - 11))
+					l.del.BackgroundColor3 = g.selling and C.amber or C.red
+					l.del.Size = UDim2.new(1, 0, 0, g.selling and 3 or 2)
+				else
+					l.place.Visible, l.placeLbl.Visible, l.del.Visible, l.delLbl.Visible = false, false, false, false
+				end
+			end
+
+			AxisTop.Text = string.format("X %.0f", mapTop)
+			AxisBottom.Text = string.format("X %.0f", mapBottom)
+		end
+
+		-- 自己的塔 (来自列表) 画在走廊里
+		local alive = {}
+		if px and mapTop then
+			for gi, g in ipairs(GROUPS) do
+				for _, t in ipairs(GetGroupTowers(g)) do
+					alive[t] = true
+					local base
+					for _, b in ipairs(g.towers) do
+						if InstMatches(t.Name, b) then base = b break end
+					end
+					local ok, cf = pcall(function() return t:GetPivot() end)
+					if ok and cf and base then
+						local d = dots[t]
+						if not d then
+							local f = New("Frame", {
+								Size = UDim2.new(0, 18, 0, 18), AnchorPoint = Vector2.new(0.5, 0.5),
+								BackgroundColor3 = (base == "Kogane") and C.amber or (gi == 1 and C.accent or C.rose),
+								BorderSizePixel = 0, ZIndex = 4,
+							}, Corridor)
+							Corner(f, 9)
+							Stroke(f, C.bg, 1.5, 0)
+							local l = Label(f, TAG[base] or "??", 8, C.bg, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+							l.Size = UDim2.new(1, 0, 1, 0)
+							l.ZIndex = 5
+							d = { frame = f }
+							dots[t] = d
+						end
+						d.frame.Position = UDim2.new(LANE[base] or 0.5, 0, 0, math.clamp(MapY(cf.Position.X), 9, COR_H - 9))
+					end
+				end
+			end
+		end
+		for inst, d in pairs(dots) do
+			if not alive[inst] then
+				d.frame:Destroy()
+				dots[inst] = nil
+			end
+		end
+
+		-- 右侧信息
+		SPinata.Text = px and string.format("%.1f", px) or "-"
+
+		local function DelText(g)
+			if px and g.anchor then
+				local remain = Margin(g) + (g.anchor.X - px) * Dir(g)
+				return remain <= 0 and "即将删除" or string.format("还差 %.0f 格", remain), remain
+			end
+			return "-", nil
+		end
+
+		local t1, r1 = DelText(GROUPS[1])
+		local t2, r2 = DelText(GROUPS[2])
+		SStarterDel.Text, SStarterDel.TextColor3 = t1, (r1 and r1 <= 5) and C.amber or C.text
+		SMegunaDel.Text, SMegunaDel.TextColor3 = t2, (r2 and r2 <= 5) and C.amber or C.text
+
+		local function StateText(g)
+			if g.selling then return "删除中", C.red end
+			local expected, have = 0, #GetGroupTowers(g)
+			for _, base in ipairs(g.towers) do
+				if uuidByName[base] or base == "Kogane" then expected = expected + 1 end
+			end
+			if have >= expected and expected > 0 then
+				return string.format("就位 %d/%d", have, expected), C.green
+			end
+			return string.format("放置中 %d/%d", have, expected), C.amber
+		end
+		SStarterState.Text, SStarterState.TextColor3 = StateText(GROUPS[1])
+		SMegunaState.Text, SMegunaState.TextColor3 = StateText(GROUPS[2])
+		SOffset.Text = GROUPS[1].offset .. " / " .. GROUPS[2].offset
+
+		-- 日志
+		local now = os.time()
+		for i, row in ipairs(logRows) do
+			local e = Log[i]
+			if e then
+				local ago = now - e.t
+				row.Text = string.format("%s  %s", ago < 60 and (ago .. "s") or (math.floor(ago / 60) .. "m"), e.text)
+				row.TextColor3 = (e.kind == "sell") and C.red or C.green
+			else
+				row.Text = ""
+			end
+		end
+	end
+
+	local function Refresh()
+		local want = WantPinata()
+		local inGame = IsInGame()
+		local pinata = IsPinataMap()
+		local cgGame = inGame and (not pinata) and IsCullingGame()
+
+		LobbyPage.Visible = not inGame
+		PinataPage.Visible = pinata
+		CGPage.Visible = cgGame
+		OtherPage.Visible = inGame and (not pinata) and (not cgGame)
+
+		pcall(RefreshClock)
+
+		local badge, color, status
+		if pinata then
+			if not lastPinataX then
+				badge, color = "NO PINATA", C.gray
+			elseif GROUPS[1].selling or GROUPS[2].selling then
+				badge, color = "RESET", C.amber
+			else
+				badge, color = "ACTIVE", C.green
+			end
+			status = string.format("Pinata · 我的塔 %d 座", #MyTowers())
+			pcall(RefreshPinata)
+		elseif cgGame then
+			badge, color = "CULLING", C.green
+			status = string.format("Culling Games · 我的塔 %d 座", #MyTowers())
+			pcall(RefreshCG)
+		elseif inGame then
+			badge, color, status = "OTHER MAP", C.gray, LobbyState.status
+		else
+			badge = want and "→ PINATA" or "LOBBY"
+			color = want and C.amber or C.accent
+			status = LobbyState.status
+			pcall(RefreshLobby)
+		end
+
+		SetBadge(badge, color)
+		Status.Text = status or ""
+	end
+
+	task.spawn(function()
+		while task.wait(0.15) do
+			pcall(Refresh)
+		end
+	end)
+
+	--------------------------------------------------------
+	-- 拖动 / 开关
+	--------------------------------------------------------
+	do
+		local dragging, dragStart, startPos
+		Header.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = input.Position
+				startPos = Main.Position
+				input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then dragging = false end
+				end)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local d = input.Position - dragStart
+				Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+	end
+
+	local ToggleBtn = New("TextButton", {
+		Name = "ToggleBtn", Size = UDim2.new(0, 40, 0, 40), Position = UDim2.new(1, -64, 0.5, -20),
+		BackgroundColor3 = C.bg, Text = "P", TextColor3 = C.accent, TextSize = 15,
+		Font = Enum.Font.GothamBold, AutoButtonColor = false, ZIndex = 50,
+	}, Gui)
+	Corner(ToggleBtn, 20)
+	local ToggleStroke = Stroke(ToggleBtn, C.accent, 1.5, 0.45)
+	ToggleBtn.MouseEnter:Connect(function() Tween(ToggleStroke, { Transparency = 0 }, 0.15) end)
+	ToggleBtn.MouseLeave:Connect(function() Tween(ToggleStroke, { Transparency = 0.45 }, 0.15) end)
+
+	local function SetUiVisible(v)
+		Main.Visible = v
+		Tween(ToggleBtn, { BackgroundColor3 = v and C.bg or C.card }, 0.2)
+	end
+
+	do
+		local pressing, moved = false, false
+		local pressPos, btnStart
+
+		ToggleBtn.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				pressing = true
+				moved = false
+				pressPos = input.Position
+				btnStart = ToggleBtn.Position
+				input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then
+						pressing = false
+						if not moved then SetUiVisible(not Main.Visible) end
+					end
+				end)
+			end
+		end)
+
+		UserInputService.InputChanged:Connect(function(input)
+			if pressing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local d = input.Position - pressPos
+				if d.Magnitude > 6 then moved = true end
+				if moved then
+					ToggleBtn.Position = UDim2.new(btnStart.X.Scale, btnStart.X.Offset + d.X, btnStart.Y.Scale, btnStart.Y.Offset + d.Y)
+				end
+			end
+		end)
+	end
+
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if processed then return end
+		if input.KeyCode == Enum.KeyCode.RightControl then
+			SetUiVisible(not Main.Visible)
+		end
+	end)
+end)
+
+if not uiOk then
+	warn("[PinataStarter] UI 加载失败, 其余功能照常运行: " .. tostring(uiErr))
+end
+
+print("[PinataStarter] 已启动 · RightControl / 右侧小按钮 显示隐藏 UI")
+
+]==]
+
+local fn, compileErr = loadstring(SRC, "=PinataStarter")
+if not fn then
+	warn("[PinataStarter] 编译错误: " .. tostring(compileErr))
+	Banner("PinataStarter 编译错误 (把这段发给我):\n" .. tostring(compileErr), true)
+	return
+end
+
+local ok, runErr = xpcall(fn, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
+if not ok then
+	warn("[PinataStarter] 运行错误: " .. tostring(runErr))
+	Banner("PinataStarter 运行错误 (把这段发给我):\n" .. tostring(runErr), true)
+end
