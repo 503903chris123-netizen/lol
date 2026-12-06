@@ -58,7 +58,7 @@ local SRC = [==[
 --  局内 (Map 是 Anniversary / 场上有 Pinata): 跟着 Workspace.Mobs.Pinata 远程放塔 / 升级 / 开领域 (不走路)
 --    只认自己的塔: 自己的塔登记在 Registry 列表里 (Tower.Config.Owner == 自己, 或刚放下的), 放 / 升 / 删 / 开领域都只看这个列表
 --    Starter (Miracle / Harvester): 一开始放在固定位置; Pinata 越过它之后, 删掉, 改放在 Pinata 的 X + offset
---    Meguna  (King / Kogane / Amplifying): 放在 Pinata 的 X + offset, Pinata 越过塔 margin 格再删掉重放
+--    Meguna  (King / Kogane / TreeOfLife): 放在 Pinata 的 X + offset, Pinata 越过塔 margin 格再删掉重放
 --    Kogane: 必须先有自己的 KingOfCursesEvo (Meguna), 绑定到它上面才放; 自己的 Kogane 是 0 就一直循环放
 --    KingOfCursesEvo (Meguna) 到 3 级后不再开领域, 其他塔照常开
 --  局外 (大厅):
@@ -287,7 +287,7 @@ local GROUPS = {
 	-- offset: 放在 Pinata 的 X + offset; margin: Pinata 越过塔多少格才删掉重放
 	{ id = "starter", title = "Starter", short = "S", sub = "Miracle / Harvester", towers = { "MiracleSorcerer", "HarvesterCurse" },
 	  offset = -20, margin = 20, initial = Vector3.new(113.79, FIXED_Y, FIXED_Z) },
-	{ id = "meguna",  title = "Meguna",  short = "M", sub = "King / Kogane / Amplifying", towers = { "KingOfCursesEvo", "Kogane", "AmplifyingSorcerer" },
+	{ id = "meguna",  title = "Meguna",  short = "M", sub = "King / Kogane / TreeOfLife", towers = { "KingOfCursesEvo", "Kogane", "TreeOfLife" },
 	  offset = -80, margin = 80 },
 }
 for _, g in ipairs(GROUPS) do
@@ -303,7 +303,7 @@ local MEGUNA_NAME = "KingOfCursesEvo"
 local KOGANE_UUID = "f4794151-3ac0-47a5-8dab-05829561c830"
 local KOGANE_ANGLES = CFrame.Angles(-3.1415927410125732, 0, -3.1415927410125732)
 
-local AMPLIFYING = "AmplifyingSorcerer"   -- 实际名字不确定: 名字里带 "amplif" 的都算
+local TREEOFLIFE = "TreeOfLife"   -- 实际名字不确定: 名字去掉空格后带 "treeoflife" 的都算
 local realName = {}                        -- [基础塔名] = GetAllData 里查到的真实塔名 (去掉编号)
 
 --========================================================--
@@ -411,8 +411,8 @@ local function NameMatches(instName, base)
 end
 
 local function DataNameMatches(base, name)
-	if base == AMPLIFYING then
-		return string.find(string.lower(tostring(name)), "amplif", 1, true) ~= nil
+	if base == TREEOFLIFE then
+		return string.find((string.lower(tostring(name)):gsub("[%s_%-]", "")), "treeoflife", 1, true) ~= nil
 	end
 	return NameMatches(name, base)
 end
@@ -424,8 +424,8 @@ end
 
 -- 场上的塔实例是否属于这个塔名
 local function InstMatches(instName, base)
-	if base == AMPLIFYING then
-		return string.find(string.lower(tostring(instName)), "amplif", 1, true) ~= nil
+	if base == TREEOFLIFE then
+		return string.find((string.lower(tostring(instName)):gsub("[%s_%-]", "")), "treeoflife", 1, true) ~= nil
 	end
 	return NameMatches(instName, realName[base] or base)
 end
@@ -1558,7 +1558,7 @@ end)
 --========================================================--
 -- CULLING GAMES 局内 (Workspace.Map.Colony1~5) · 只认自己列表里的塔
 --  开局: HarvesterCurse x1 -> MiracleSorcerer x2
---  之后: AmplifyingSorcerer x1 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
+--  之后: TreeOfLife x1 -> Kogane x1 (绑定自己的 KingOfCursesEvo)
 --  King: 金币 >= 2400 就放 (任何时候, 没放过才放); 不再放 Gojo
 --  所有塔放同一个坐标 (按 Colony 取), 升级所有自己的塔
 --  整点前后 (WantPinata) 时, 所有 CG 局内逻辑暂停 (IsCullingGame 返回 false)
@@ -1569,15 +1569,15 @@ local CG_KING_GOLD = 2400
 local CG = { openingComplete = false, upgradeEnabled = false, stopAll = false }
 
 local CG_TOWERS = {
-	HARVESTER = "HarvesterCurse", MIRACLE = "MiracleSorcerer", AMPLIFYING = "AmplifyingSorcerer",
+	HARVESTER = "HarvesterCurse", MIRACLE = "MiracleSorcerer", TREEOFLIFE = "TreeOfLife",
 	KING = "KingOfCursesEvo", KOGANE = "Kogane",
 }
 local CG_NAMES = {
-	HARVESTER = "Harvester", MIRACLE = "Miracle", AMPLIFYING = "Amplifying", KING = "King", KOGANE = "Kogane",
+	HARVESTER = "Harvester", MIRACLE = "Miracle", TREEOFLIFE = "TreeOfLife", KING = "King", KOGANE = "Kogane",
 }
 local CG_FARM = {}   -- UI 用 (没有农场塔的概念)
-local CG_TARGET = { HARVESTER = 1, MIRACLE = 2, AMPLIFYING = 1, KING = 1, KOGANE = 1 }
-local CG_ORDER = { "HARVESTER", "MIRACLE", "AMPLIFYING", "KING", "KOGANE" }
+local CG_TARGET = { HARVESTER = 1, MIRACLE = 2, TREEOFLIFE = 1, KING = 1, KOGANE = 1 }
+local CG_ORDER = { "HARVESTER", "MIRACLE", "TREEOFLIFE", "KING", "KOGANE" }
 
 -- 每个 Colony 的放置坐标 (所有塔共用)
 local CG_POS = {
@@ -1607,11 +1607,11 @@ local function CGPosition()
 	return CG_POS[CurrentColony() or "Colony1"] or CG_POS.Colony1
 end
 
--- 塔名匹配: Amplifying 名字里带 "amplif"; King 认 KingOfCursesEvo 或 meguna 开头
+-- 塔名匹配: TreeOfLife 名字去掉空格后带 "treeoflife"; King 认 KingOfCursesEvo 或 meguna 开头
 local function CGMatch(key, instName)
 	local n = string.lower(tostring(instName))
-	if key == "AMPLIFYING" then
-		return string.find(n, "amplif", 1, true) ~= nil
+	if key == "TREEOFLIFE" then
+		return string.find((n:gsub("[%s_%-]", "")), "treeoflife", 1, true) ~= nil
 	end
 	if key == "KING" then
 		return NameMatches(instName, CG_TOWERS.KING) or string.sub(n, 1, 6) == "meguna"
@@ -1761,8 +1761,8 @@ task.spawn(function()
 				CG.openingComplete = true
 				CG.upgradeEnabled = true
 
-				-- Amplifying, 然后 Kogane (等自己的 King 出现后绑定它)
-				CGPlace("AMPLIFYING")
+				-- TreeOfLife, 然后 Kogane (等自己的 King 出现后绑定它)
+				CGPlace("TREEOFLIFE")
 				CGPlace("KOGANE")
 			end
 		end)
@@ -1913,6 +1913,7 @@ local uiOk, uiErr = pcall(function()
 	local Main = New("Frame", {
 		Name = "Main", Size = UDim2.new(0, 324, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
 		Position = UDim2.new(0, 24, 0.5, -230), BackgroundColor3 = C.bg, BorderSizePixel = 0,
+		Active = true,   -- 吞掉点击, 不会穿透到后面的游戏按钮
 	}, Gui)
 	Corner(Main, 18)
 	Stroke(Main, C.line, 1, 0.05)
@@ -2161,9 +2162,9 @@ local uiOk, uiErr = pcall(function()
 	local function RoadX(frac) return 0.5 + (frac - 0.5) * (ROAD_W - 22) / COR_W end
 	local LANE = {
 		MiracleSorcerer = RoadX(0.15), HarvesterCurse = RoadX(0.85),
-		KingOfCursesEvo = RoadX(0.0), Kogane = RoadX(0.5), AmplifyingSorcerer = RoadX(1.0),
+		KingOfCursesEvo = RoadX(0.0), Kogane = RoadX(0.5), TreeOfLife = RoadX(1.0),
 	}
-	local TAG = { MiracleSorcerer = "Mi", HarvesterCurse = "Ha", KingOfCursesEvo = "Ki", Kogane = "Ko", AmplifyingSorcerer = "Am" }
+	local TAG = { MiracleSorcerer = "Mi", HarvesterCurse = "Ha", KingOfCursesEvo = "Ki", Kogane = "Ko", TreeOfLife = "To" }
 
 	-- 顶部 / 底部 X 刻度
 	local AxisTop = Label(MapCard, "", 9, C.dim, Enum.Font.Gotham, Enum.TextXAlignment.Left)
@@ -2423,7 +2424,7 @@ local uiOk, uiErr = pcall(function()
 		elseif not CG.openingComplete then
 			JPhase.Text, JPhase.TextColor3 = "开局: Harvester ×1 → Miracle ×2", C.amber
 		else
-			JPhase.Text, JPhase.TextColor3 = "Amplifying → Kogane · 全部升级", C.green
+			JPhase.Text, JPhase.TextColor3 = "TreeOfLife → Kogane · 全部升级", C.green
 		end
 
 		do
