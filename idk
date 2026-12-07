@@ -1898,6 +1898,57 @@ task.spawn(function()
 	end
 end)
 
+-- VoteSkip: CG 局内每 0.5 秒调用一次
+local CG_VOTESKIP_DELAY = 0.5
+
+task.spawn(function()
+	local remote
+	while task.wait(CG_VOTESKIP_DELAY) do
+		pcall(function()
+			if not IsCullingGame() or CG.stopAll then return end
+
+			if not remote or not remote.Parent then
+				local r = ReplicatedStorage:FindFirstChild("Remotes")
+				remote = r and r:FindFirstChild("VoteSkip")
+			end
+			if not remote then return end
+
+			if remote:IsA("RemoteFunction") then
+				task.spawn(function() pcall(function() remote:InvokeServer() end) end)
+			else
+				remote:FireServer()
+			end
+		end)
+	end
+end)
+
+-- King 领域: CG 局内循环开 (只开自己的 King); CG_DOMAIN_MAX_LEVEL = nil 表示不限等级, 填数字 = 到这个等级后不再开
+local CG_DOMAIN_MAX_LEVEL = nil
+
+task.spawn(function()
+	local remote
+	while task.wait(DOMAIN_DELAY) do
+		pcall(function()
+			if not IsCullingGame() or CG.stopAll then return end
+
+			if not remote or not remote.Parent then
+				local r = ReplicatedStorage:FindFirstChild("Remotes")
+				r = r and r:FindFirstChild("Towers")
+				r = r and r:FindFirstChild(MEGUNA_NAME)
+				remote = r and r:FindFirstChild("DomainActive")
+			end
+			if not remote then return end
+
+			for _, t in ipairs(CGTowers("KING")) do
+				local lv = TowerLevel(t)
+				if CG_DOMAIN_MAX_LEVEL == nil or lv == nil or lv < CG_DOMAIN_MAX_LEVEL then
+					pcall(function() remote:FireServer(t) end)
+				end
+			end
+		end)
+	end
+end)
+
 --========================================================--
 -- UI
 --   大厅: Culling Games 传送器 / Pinata 传送器 两个框 (人数) + 下次刷新
